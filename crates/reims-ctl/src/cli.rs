@@ -187,7 +187,15 @@ On Linux, the VM's QEMU runs in a systemd user unit of its own, reims-ctl-NAME.s
 a share of the CPU of its own beside other work, a build in the terminal that started it among \
 it; systemctl --user status reims-ctl-NAME.scope shows it. Where no systemd user manager \
 answers, or from an SSH login whose manager does not linger (loginctl enable-linger), QEMU runs \
-as part of the terminal's work instead, and the start warns so.";
+as part of the terminal's work instead, and the start warns so.
+
+An x86-64 VM's macOS sees this host's processor: sysctl machdep.cpu.brand_string reads its name \
+as the host gives it, and About This Mac shows the Intel family Apple has a name for: Core i3, \
+i5, i7 or i9 by the host's own (a Core Ultra 7 or a Ryzen 7 shows as Core i7), and Xeon for a \
+Xeon, Threadripper or EPYC. The start writes it into the VM's OpenCore image where the image \
+holds another, as after the VM moves to another host; a processor of no such family keeps \
+OpenCore's own pick. The cores shown are the VM's CPUs. Where Apple has no name for that many \
+cores in the family, such as 3 or 5, or an i9 with 4, About This Mac says Unknown.";
 
 const VIEW_HELP: &str = "\
 For a VM on a host with no screen, to set macOS up before it has screen sharing or remote \

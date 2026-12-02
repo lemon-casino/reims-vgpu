@@ -133,7 +133,8 @@ impl FillPlane {
 }
 
 /// Where a source plane lies: its buffer's bytes, its first byte, the bytes from one of its rows
-/// to the next, the bytes of a row, and the rows it holds.
+/// to the next, the bytes of a row, the rows of its crop, and the rows it holds, those below the
+/// crop for a coded picture among them ([`OutputPlane::rows_held`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Source {
     pub(super) length: u64,
@@ -141,6 +142,7 @@ pub(super) struct Source {
     pub(super) bytes_per_row: u64,
     pub(super) row_bytes: u64,
     pub(super) height: u64,
+    pub(super) rows_held: u64,
 }
 
 impl Source {
@@ -151,6 +153,7 @@ impl Source {
             bytes_per_row: plane.bytes_per_row,
             row_bytes: plane.row_bytes,
             height: plane.height,
+            rows_held: plane.rows_held,
         }
     }
 }

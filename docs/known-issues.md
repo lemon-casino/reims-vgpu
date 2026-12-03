@@ -32,6 +32,30 @@ reims-ctl set mac --env MESA_VK_DEVICE_SELECT=1002:15bf
 GPU on your host, the VM gets the first GPU Vulkan lists. A Mac has one GPU, so there's nothing to
 pick there.
 
+## About This Mac can say "Unknown" for the processor
+
+On an Intel Mac guest, About This Mac names your host's processor the way Apple names the
+processors of Intel Macs: its family, with the number of cores in front, such as "Quad-Core Intel
+Core i7". It counts your VM's CPUs rounded up to a power of two, so a VM with 3 CPUs shows
+"Quad-Core" and one with 5, 6 or 7 shows "8-Core". System Information's "Total Number of Cores"
+still shows how many CPUs the VM has. macOS only has names for the core counts Apple's Macs had,
+so where none of them had that many cores in your processor's family, About This Mac says
+"Unknown" instead. It shows a name for:
+
+- Core i3 with 2 to 4 CPUs;
+- Core i5 and Core i7 with 2 to 8 CPUs;
+- Core i9 with 5 to 8 CPUs;
+- Xeon with 1 to 16 CPUs: Xeon up to 4, and Xeon W from 5.
+
+So a VM with 10 CPUs on a Core i7 host, or 4 CPUs on a Core i9 host, shows "Unknown". To see the
+name, give the VM a count from the list, such as `reims-ctl set mac --cpus 8`. A new VM gets half
+your host's CPUs, at least 2 and at most 8.
+
+macOS has names for Intel processors only. On an AMD host, About This Mac shows the Intel family
+of the same rank: a Ryzen 7 shows as a Core i7, and a Threadripper or an EPYC as a Xeon. A newer
+Intel Core Ultra 7 shows as a Core i7 too. In the guest, `sysctl machdep.cpu.brand_string` still
+reads your processor's own name.
+
 ## Video on Windows
 
 We've found three bugs when a guest plays 4K H.264 video on a Windows host. We test that on an
@@ -91,13 +115,16 @@ or has no player for them at all:
   guest on that card. An Intel Iris Xe decodes all of them, except 4:2:0
   video at 8 or 10 bits that uses HEVC's range extensions profiles, which we don't take from
   Intel's driver yet.
-- **JPEG decoding on arm64 guests.** macOS 14.6.1 and 26.6.2 look for Apple's own JPEG and scaler
-  hardware by name before they hand a photo or a Motion JPEG video to a GPU. Our virtual
+- **JPEG decoding.** On arm64 guests, macOS 14.6.1 and 26.6.2 look for Apple's own JPEG and
+  scaler hardware by name before they hand a photo or a Motion JPEG video to a GPU. Our virtual
   machines have neither, so they decode JPEG in software. Our virtual GPU decodes JPEG when
-  asked directly, but no app's route asks it.
+  asked directly, but no app's route asks it. Intel Mac guests decode and encode JPEG in
+  software too: macOS sends JPEG only to Apple's own JPEG hardware there as well, and the Intel
+  Mac we checked, a 2019 MacBook Pro, doesn't have it either.
 - **Some VP9 formats on arm64 guests.** arm64 guests decode VP9 on the host's GPU in the formats
   its driver decodes. On an Intel Iris Xe that's 4:2:0 at 8, 10 and 12 bits and 4:4:4 at 8, 10
-  and 12 bits, but no 4:2:2. On the AMD and NVIDIA GPUs we tested it's 4:2:0 at 8 and 10 bits.
+  and 12 bits, but no 4:2:2. On an NVIDIA RTX 3090 it's 4:2:0 at 8, 10 and 12 bits, and on the
+  AMD GPUs we tested 4:2:0 at 8 and 10 bits.
   arm64 macOS has no VP9 decoding of its own, so a stream in a format the host's GPU doesn't
   decode has no player in the guest. Our virtual GPU doesn't take two formats on any host: 4:4:0,
   and VP9's RGB colour space.
@@ -169,10 +196,11 @@ reading the picture, it can read part of the next one.
 
 ## Sound comes after video on Windows
 
-On a Windows host, a VM's sound reaches your speakers about 0.1 s after the guest sends it, and
+On a Windows host, a VM's sound reaches your speakers about 0.07 s after the guest sends it, and
 macOS in the VM is told it plays within about 2 ms. So a video player in the guest shows each
-frame about 0.1 s before you hear the sound that goes with it. We measured this on our Windows
-test host, and haven't measured other hosts yet.
+frame about 0.07 s before you hear the sound that goes with it. On a Linux host the same wait is
+about 0.03 to 0.05 s. We measured these on our Windows and Linux test hosts, and haven't measured
+other hosts yet.
 
 macOS gets that 2 ms from its own driver for the VM's sound device, which reports the same figure
 whatever the host does. Telling it the real delay needs a driver of ours in the guest, which we
@@ -220,19 +248,24 @@ display refresh shows about 30% of its frames a refresh late, because under the 
 power policy its CPU runs the guest's and the host's graphics work at about 1.3 GHz, too slow to
 finish each frame within one refresh.
 
-## The pointer moves differently while the guest shares its screen
+## The pointer can move differently while the guest shares its screen
 
-While an app in the guest records or shares the screen, such as a video call's screen share or
-macOS's own screen recording, macOS hides the mouse cursor and draws it into the picture itself.
-To the window, that looks like a game hiding the cursor to steer by the mouse. So while the window
-has captured input, the pointer switches to the way it works for games 50 ms after you first move
-the mouse, and stays that way until the recording or share stops. The guest then moves the cursor
-by your mouse's own movement and the guest's mouse settings rather than your host's pointer speed,
-so it can feel slower. Your host's pointer also stays hidden inside the window, and can't move on
-to another of the VM's displays. To get the normal pointer back, press the release chord once
-(Ctrl+Alt+Super, Ctrl+Alt+Win on Windows, or ⌃⌥⌘ on a Mac, where Window ▸ Release Input does the
-same). The pointer then stays normal until macOS shows its cursor again, which it does when the
-recording or share stops, even if you click back into the guest's picture meanwhile.
+When a game hides the mouse cursor while the window has captured input, the window hands the game
+your mouse's own movement instead of your host's pointer. Some apps hide the cursor too when they
+record or share the screen, and draw it into the picture themselves. On an Intel (x86-64) macOS
+guest, the pointer stays normal through macOS's own screen recording, whose hidden cursor the
+window tells apart from a game's, and through Screen Sharing, which doesn't hide the cursor. A
+game you play while macOS records the screen gets the normal pointer too, so it may not turn its
+camera with your mouse until the recording stops. We haven't checked other apps that share the
+screen. On an Apple silicon (arm64) guest the window can't tell a recording's hidden cursor from a
+game's yet, so if a recording hides the cursor there, the pointer switches to the way it works for
+games: it then moves by your mouse's own movement and the guest's mouse settings, and can't move
+on to another of the VM's displays.
+
+If the pointer switches while the guest's screen is shared or recorded, press the release chord
+once (Ctrl+Alt+Super, Ctrl+Alt+Win on Windows, or ⌃⌥⌘ on a Mac, where Window ▸ Release Input does
+the same). The pointer then stays normal until macOS shows its cursor again, which it does when
+the recording or share stops, even if you click back into the guest's picture meanwhile.
 
 ## Touchpad scrolling moves in steps of 10 points on Intel Mac guests
 
@@ -242,6 +275,23 @@ adds up. macOS's own driver counts scrolling in whole steps, and nothing a devic
 a step smaller. The guest also gets the distance only, not the gesture: macOS doesn't see a swipe
 begin or end. arm64 guests scroll through their own virtual tablet instead, which gets the
 gesture too.
+
+## A stuck GPU closes the VM when it restarts
+
+When a VM restarts, reims-vgpu first waits for the host's GPU to finish the work the guest gave it
+before the restart, so none of that work writes into the restarted guest's memory. Usually that
+takes a few milliseconds. While it waits, the VM is frozen: its window doesn't change and the guest
+doesn't respond. If it waits more than 2 seconds, reims-ctl shows that the VM's restart is waiting
+for the GPU, and how many pieces of work are left.
+
+It keeps waiting as long as the GPU keeps finishing that work, up to 10 minutes. If 30 seconds go by
+without the GPU finishing any of it, we treat the GPU as stuck: the VM's window closes, the VM
+stops, and reims-ctl shows `stopped: reims-vgpu: fatal: platform call the device's reset: the GPU
+had not run the work committed before the reset: ...`, with where QEMU's log is. A single piece of
+GPU work that runs longer than 30 seconds, on a driver that never stops it, ends the same way.
+The drivers we test stop hung work well before that (AMD's after 2 seconds, Intel's within 25),
+so this only happens on a GPU no driver recovered. Start the VM again. If it happens again, send
+us QEMU's log.
 
 ## On a Mac
 

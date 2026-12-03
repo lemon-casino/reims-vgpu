@@ -129,6 +129,12 @@ pub trait GraphicsVideo<P: Platform>: Send + Sync {
     fn guest_decodes(&self) -> bool {
         false
     }
+    /// The decoders VideoToolbox's paravirtual decoder list names, where the arm answers them
+    /// itself; `None`, the default, where they are [`Self::caps`]' decode entries'
+    /// (`graphics::vt_decoders`).
+    fn guest_decoder_list(&self) -> Option<Vec<reims_vgpu_video::paravirt::Decoder>> {
+        None
+    }
     /// Why a decoder of `codec` from [`Self::guest_decoder`] decodes none of `stream`'s pictures,
     /// a stream the codec crate's decoder takes, for VideoToolbox's session of it to be refused
     /// at its start (`reims_vgpu_video::paravirt::Backend::declines`); `None` where it decodes
@@ -204,6 +210,14 @@ pub trait GuestDecoder<P: Platform>: Send {
     /// the device's over the surface's pages ([`GuestOutput::buffer`]), which its caller then
     /// makes for a 4:4:4 surface: false, the default, where none is to be made.
     fn lands_4_4_4_by_gpu(&self) -> bool {
+        false
+    }
+
+    /// Whether the device's GPU writes every picture of its into the surface, of any format,
+    /// through a buffer of the device's over the surface's pages ([`GuestOutput::buffer`]),
+    /// which its caller then makes for each surface: false, the default, where only
+    /// [`GuestDecoder::lands_4_4_4_by_gpu`]'s are.
+    fn lands_by_gpu(&self) -> bool {
         false
     }
 
@@ -289,7 +303,8 @@ pub struct GuestOutput<'a, P: Platform> {
     /// Its memory, the surface's first byte its first.
     pub memory: &'a dyn DeviceMemory,
     /// A Shared buffer of the device's over its pages, the surface's first byte its first, for
-    /// the device's GPU to write them in place, where the decoder lands 4:4:4 pictures so
+    /// the device's GPU to write them in place, where the decoder lands every picture so
+    /// ([`GuestDecoder::lands_by_gpu`]), or lands 4:4:4 pictures so
     /// ([`GuestDecoder::lands_4_4_4_by_gpu`]) and the surface is 4:4:4; `None` otherwise, and
     /// where the device made none.
     pub buffer: Option<&'a P::Buffer>,
@@ -1007,6 +1022,11 @@ fn decode_picture<P: Platform>(
     }
     let (luma, chroma) =
         objs.video_planes(tag, m.luma_texture_obj_id, m.chroma_texture_obj_id, true)?;
+    let planes = [
+        (m.luma_texture_obj_id, &luma),
+        (m.chroma_texture_obj_id, &chroma),
+    ];
+    objs.coded_rows(planes, m.output_rows);
     let decode = VideoDecode {
         bitstream,
         offset: m.bitstream_offset,
@@ -1292,7 +1312,9 @@ impl<P: Platform> GraphicsDecoder<P> {
     }
 
     /// Waits on the calling thread, before the video op `tag` reads or writes the device cache of
-    /// the block at `block`, for the host's own work on it: the cache's last fill, then a copy of
+    /// the block at `block`, for the host's own work on it: the cache's last fill asked before the
+    /// begin of the command buffer walked ended (a fill asked since follows the buffer, made at
+    /// its finish, after this wait: [`super::surface_cache::Caches::wait_filled`]), then a copy of
     /// its last picture into its pages still in flight; and then for the command buffers
     /// committed before it that used the cache with no video op, of every queue, its own buffer's
     /// queue among them ([`super::surface_cache::Caches::wait_users_ended`]): where `decode`, a
@@ -1333,9 +1355,12 @@ impl<P: Platform> GraphicsDecoder<P> {
         };
         let now = || clock.now_mono();
         let own = self.walk_queue.get();
-        let done = self.surface_caches.wait_filled(block, &mut over, &now)
-            && self.surface_caches.wait_copied_out(block, &mut over)
-            && (self.surface_caches).wait_users_ended(block, !decode, own, &mut over, &now);
+        let below = self.walk_counted.get();
+        let done = self
+            .surface_caches
+            .wait_filled(block, below, &mut over, &now)
+            && self.surface_caches.wait_copied_out(block, below, &mut over)
+            && (self.surface_caches).wait_users_ended(block, !decode, own, below, &mut over, &now);
         if named {
             log::info!(
                 target: "reims_vgpu::graphics",
@@ -1430,6 +1455,35 @@ impl<P: Platform> GraphicsDecoder<P> {
                 Some((block, [plane(luma), plane(chroma)]))
             })
             .collect()
+    }
+
+    /// The coded rows a decode into `planes` (its luma's and its chroma's, each with the texture
+    /// that names it) may write below each plane's own, `output_rows` luma rows and half as many
+    /// chroma rows from each plane's first (`OutputPlane::rows_held`), where the plane lies in
+    /// its surface's device cache's buffer: that cache's copies move them from now on, as far as
+    /// the surface holds rows for the plane
+    /// ([`Caches::decoded_rows`](super::surface_cache::Caches::decoded_rows)), so its pages take
+    /// the rows below the crop that the decode wrote, as a Mac's decoder writes them. A plane
+    /// whose picture lands in its cache's surface (`VideoPlane::surface`, on Windows
+    /// `VideoPlane::drawn`) writes none of the buffer.
+    pub(super) fn coded_rows(&self, planes: [(u64, &VideoPlane<'_, P>); 2], output_rows: u32) {
+        let output_rows = u64::from(output_rows);
+        let rows = [output_rows, output_rows.div_ceil(2)];
+        for ((id, plane), rows) in planes.into_iter().zip(rows) {
+            #[cfg(unix)]
+            let apart = plane.surface.is_some();
+            #[cfg(windows)]
+            let apart = plane.drawn.is_some();
+            if !plane.cached || apart || rows <= plane.height {
+                continue;
+            }
+            let Some(place) = self.entry(id).and_then(|e| e.place) else {
+                continue;
+            };
+            if let Some((block, _)) = self.span_of(place.buffer_obj_id) {
+                (self.surface_caches).decoded_rows(block, place.in_surface, rows);
+            }
+        }
     }
 
     /// The blocks whose device caches' buffers the decodes `decodes` write and the encodes

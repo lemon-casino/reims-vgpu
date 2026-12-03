@@ -225,6 +225,8 @@ fn start_video(sink: Option<&dyn FrameSink>) -> bool {
         );
         return false;
     }
+    // A modal loop of Windows' over a window lifts what its input holds as it starts,
+    // chained with the Win32 Unicode input hook.
     #[cfg(target_os = "windows")]
     {
         super::super::windows::install_unicode_input_hook();
@@ -431,7 +433,7 @@ mod tests {
         assert!(driver_note("x11", true, Choice::X11).contains("not to the Wayland compositor"));
         assert_eq!(driver_note("x11", false, Choice::Sdls), "");
         assert_eq!(driver_note("x11", false, Choice::X11), "");
-        assert_eq!(driver_note("wayland", true, Choice::Wayland), "");
+        assert_eq!(driver_note("wayland", true, Choice::Sdls), "");
     }
 
     /// SDL is not told to scale cursors by the screen's content scale: the window gives a

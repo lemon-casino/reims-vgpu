@@ -50,6 +50,7 @@ use std::ops::Range;
 use metal2vulkan::metal::format;
 use metal2vulkan_runtime as rt;
 
+use crate::core::platform::Encoded;
 use crate::core::platform::Platform;
 use crate::core::platform::blit::{BlitCmd, BlitEncoder, ResourceRef};
 use crate::core::platform::types::{MtlOrigin, MtlSize, NsRange};
@@ -925,10 +926,11 @@ pub(super) fn report(sel: &'static str, stopped: Option<Stop>) {
 
 impl BlitEncoder<RtPlatform> for RtObj<RtBlitEncoder> {
     /// rt's command (the module's docs); `endEncoding` ends rt's encoder. A command after it is
-    /// Metal's refusal, counted.
-    fn encode(&self, on: OnFault, cmd: BlitCmd<'_, RtPlatform>) -> RaiseResult<()> {
+    /// Metal's refusal, counted. Answers whether rt recorded it: refused where it stopped, at
+    /// Metal's refusal, an unbuilt piece or rt's own, each counted ([`report`]).
+    fn encode(&self, on: OnFault, cmd: BlitCmd<'_, RtPlatform>) -> RaiseResult<Encoded> {
         let recorded_call = crate::recorder::rec_call!(@cmd self, cmd);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
+        let recorded_answer = crate::recorder::run(|| -> RaiseResult<Encoded> {
             let _ = on;
             let sel = cmd.selector();
             let mut open = self.rt.lock();
@@ -947,8 +949,12 @@ impl BlitEncoder<RtPlatform> for RtObj<RtBlitEncoder> {
                 open.naming.end();
             }
             drop(open);
+            let encoded = match stopped {
+                None => Encoded::RECORDED,
+                Some(_) => Encoded::REFUSED,
+            };
             report(sel, stopped);
-            Ok(())
+            Ok(encoded)
         });
         crate::recorder::rec_done!(recorded_call, recorded_answer);
         recorded_answer
@@ -986,17 +992,6 @@ impl BlitEncoder<RtPlatform> for RtObj<RtBlitEncoder> {
     ) -> RaiseResult<bool> {
         let _ = (on, source, runs);
         Ok(false)
-    }
-
-    /// rt's release of the exported buffer's block to the other API's queue family
-    /// (`BlitCommandEncoder::release_to_external`, `super::export`, "The release"): one barrier
-    /// in the command buffer, after the encoder's commands before it. `Err` after `endEncoding`,
-    /// and where rt refuses it: a buffer not made exportable, or another device's.
-    #[cfg(unix)]
-    fn release_to_external(&self, buffer: &<RtPlatform as Platform>::Buffer) -> Result<(), String> {
-        let mut open = self.rt.lock();
-        let encoder = open.encoder.as_mut().ok_or("the encoder has ended")?;
-        (encoder.release_to_external(buffer.rt())).map_err(|error| format!("rt's release: {error}"))
     }
 }
 
@@ -1115,6 +1110,29 @@ mod tests {
         assert_eq!(combined, None);
     }
 
+    /// Every refusal rt counted so far, under any `rt-refused-` or `rt-unbuilt-` code: what a
+    /// command rt stopped counts ([`report`]).
+    fn refusals() -> u64 {
+        (crate::answer::degradation_counts().into_iter())
+            .filter(|(c, _)| c.starts_with("rt-refused-") || c.starts_with("rt-unbuilt-"))
+            .map(|(_, n)| n)
+            .sum()
+    }
+
+    /// Sends `cmd` to `encoder`: its answer, which says refused exactly where rt counted a
+    /// refusal for it.
+    fn sent(encoder: &RtObj<RtBlitEncoder>, cmd: BlitCmd<'_, RtPlatform>) -> Encoded {
+        let before = refusals();
+        let answer = encoder.encode(OnFault::Return, cmd).expect("never a raise");
+        let refused = refusals() - before;
+        assert_eq!(
+            answer.recorded(),
+            refused == 0,
+            "{answer:?}, with {refused} refusals counted"
+        );
+        answer
+    }
+
     /// A refused copy's detail names its kind, the size copied, each texture's pixel format,
     /// size, levels, array length, sample count, texture type, usage and storage mode, as Metal
     /// numbers them, and how it was made, with its slice, level and origin, a buffer's layout,
@@ -1195,8 +1213,9 @@ mod tests {
         unsafe { std::slice::from_raw_parts(buffer.contents().as_ptr::<u8>(), length) }.to_vec()
     }
 
-    /// Encodes `cmds` into one blit encoder of a command buffer of `queue`, ends it, commits the
-    /// command buffer and waits for it: its status then.
+    /// Encodes `cmds` into one blit encoder of a command buffer of `queue`, each answering
+    /// refused exactly where rt counted its refusal ([`sent`]), ends it, commits the command
+    /// buffer and waits for it: its status then.
     fn blit(queue: &RtObj<RtQueue>, cmds: Vec<BlitCmd<'_, RtPlatform>>) -> CommandBufferStatus {
         let on = OnFault::Return;
         let made = queue.command_buffer(on).expect("never a raise");
@@ -1204,9 +1223,12 @@ mod tests {
         let encoder = made.blit_encoder(on).expect("never a raise");
         let encoder = encoder.expect("a blit encoder");
         for cmd in cmds {
-            assert_eq!(encoder.encode(on, cmd), Ok(()));
+            sent(&encoder, cmd).go_on();
         }
-        assert_eq!(encoder.encode(on, BlitCmd::EndEncoding), Ok(()));
+        assert_eq!(
+            encoder.encode(on, BlitCmd::EndEncoding),
+            Ok(crate::core::platform::Encoded::RECORDED)
+        );
         assert_eq!(made.commit(on), Ok(()));
         assert_eq!(made.wait_until_completed(on), Ok(()));
         made.status()
@@ -1351,7 +1373,10 @@ mod tests {
         let made = made.expect("a command buffer");
         let encoder = made.render_encoder(on, &pass).expect("never a raise");
         let encoder = encoder.expect("a render encoder");
-        assert_eq!(encoder.encode(on, RenderCmd::EndEncoding), Ok(()));
+        assert_eq!(
+            encoder.encode(on, RenderCmd::EndEncoding),
+            Ok(crate::core::platform::Encoded::RECORDED)
+        );
         assert_eq!(made.commit(on), Ok(()));
         assert_eq!(made.wait_until_completed(on), Ok(()));
         assert_eq!(made.status(), done);
@@ -1683,9 +1708,16 @@ mod tests {
             let encoder = made.blit_encoder(on).expect("never a raise");
             let encoder = encoder.expect("a blit encoder");
             assert!(matches!(made.blit_encoder(on), Ok(None)));
-            assert_eq!(encoder.encode(on, cmd), Ok(()));
-            assert_eq!(encoder.encode(on, BlitCmd::EndEncoding), Ok(()));
-            assert_eq!(encoder.encode(on, BlitCmd::EndEncoding), Ok(()));
+            assert_eq!(
+                encoder.encode(on, cmd),
+                Ok(crate::core::platform::Encoded::RECORDED)
+            );
+            assert_eq!(
+                encoder.encode(on, BlitCmd::EndEncoding),
+                Ok(crate::core::platform::Encoded::RECORDED)
+            );
+            // A command after `endEncoding`: Metal's refusal.
+            assert_eq!(sent(&encoder, BlitCmd::EndEncoding), Encoded::REFUSED);
             let run = 0..64;
             assert_eq!(
                 encoder.copy_from_guest_ram(on, std::slice::from_ref(&run), &a, 0),

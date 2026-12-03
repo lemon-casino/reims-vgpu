@@ -965,7 +965,8 @@ fn through(
 /// those bytes by their pointer (module docs, "Imports of views"); refused maps are logged, and
 /// leave those bytes as they were. Where the mappings would come within the headroom of the
 /// views' budget ([`budget::claim`]), nothing is mapped, and the answer is how many they are: the
-/// views' gate then refuses the import. One at a time, so two
+/// import is then made over a copy (`crate::rt_platform`'s `buffer` docs, "A copy at the refusal
+/// point"). One at a time, so two
 /// imports of the same pages map them once.
 pub(crate) fn unfold(first: u64, end: u64) -> Result<(), u64> {
     reclaiming(|| unfold_once(first, end))
@@ -1589,6 +1590,7 @@ pub(crate) mod tests {
         let all = VIEWS.write();
         let pinned = super::super::import::pinned();
         let (seen, saw) = std::sync::mpsc::channel();
+        #[allow(clippy::disallowed_methods)] // a test's own thread, racing the fold it holds back
         let import = std::thread::spawn(move || {
             let first = std::ptr::NonNull::new(ptr(held).cast::<u8>()).unwrap();
             let hold = super::super::device_lend::hold_mappings(first, 8 * p);
@@ -1602,8 +1604,14 @@ pub(crate) mod tests {
         drop(all);
         let through = early.or_else(|_| saw.recv()).unwrap();
         let hold = import.join().unwrap();
-        assert!(look(), "the fold mapped the import's pages through dma-bufs");
-        assert!(through, "the import's look after its hold missed what the fold mapped");
+        assert!(
+            look(),
+            "the fold mapped the import's pages through dma-bufs"
+        );
+        assert!(
+            through,
+            "the import's look after its hold missed what the fold mapped"
+        );
         drop(hold);
         for (a, len) in [(at, n), (src, n)] {
             assert!(v.deallocate(a, len * p).is_success());

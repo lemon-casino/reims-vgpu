@@ -75,7 +75,9 @@
 //! the 5300M and the UHD 630 answer; the M3 Max faults it: counted at the pass
 //! ([`super::copied::STORE_OUTS_CODE`]). A buffer or heap of option bit 24 pinned in a known block
 //! that is no such copy stays there, at the guest's address, where the GPU's writes reach the
-//! bytes: counted ([`READ_ONLY_CODE`]), the process's first with a line.
+//! bytes, as the 5300M's and the UHD 630's reach a bit-24 buffer's writable pages (bit 24 does
+//! nothing on the x86 Macs, Q38), where the M3 Max drops them: counted ([`READ_ONLY_CODE`]), the
+//! process's first with a line.
 //!
 //! **Dma-bufs of the pages** (Linux). A GPU may take no pointer to some pages: RADV refuses the
 //! pages of a shared mapping of a memfd at the import, as the guest's RAM, the views of its pages
@@ -377,8 +379,9 @@ pub const DEFERRED_FOR_CODES: [(&str, &str); 10] = [
 
 /// The code of a no-copy buffer or a heap of option bit 24 pinned in a known block that is no copy
 /// whose writes are dropped (the module's docs, "Read-only memory"): the GPU's writes reach its
-/// bytes, where Metal's GPU drops a kernel's and a blit's writes and faults a render pass's store.
-/// Counted per buffer or heap.
+/// bytes, as the x86 Macs' GPUs write a bit-24 buffer's writable pages, where the M3 Max drops a
+/// kernel's and a blit's writes and faults a render pass's store (docs/graphics-kext/
+/// dgpu-oracle.md, Q38). Counted per buffer or heap.
 pub const READ_ONLY_CODE: &str = "rt-no-copy-read-only";
 
 /// The code of an import of the host's memory made as a copy whose GPU writes are dropped, of
@@ -2624,9 +2627,10 @@ pub(super) fn read_only(sel: &'static str) {
     if !READ_ONLY_SAID.swap(true, Ordering::Relaxed) {
         log::warn!(
             target: TARGET,
-            "{sel}: option bit 24 (read-only) is taken and answered without, but the GPU's writes \
-             reach a no-copy buffer's bytes, where Metal's GPU drops a kernel's and a blit's \
-             writes and faults a render pass's store ({READ_ONLY_CODE}), counted from here"
+            "{sel}: option bit 24 (read-only) is taken and answered without, and the GPU's \
+             writes reach a no-copy buffer's bytes in a known block, as the x86 Macs' GPUs write \
+             them, where the M3 Max drops a kernel's and a blit's writes and faults a render \
+             pass's store ({READ_ONLY_CODE}), counted from here"
         );
     }
 }
@@ -2713,6 +2717,28 @@ fn texel_bytes(desc: &TextureDesc, offset: u64, bytes_per_row: u64, length: u64)
     start.min(length)..offset.saturating_add(span).min(length)
 }
 
+/// The name a texture not made in place counts its why under, of rt's cause `cause`
+/// (`OverCause`): rt's own counts' name for it (`rt-over-copies-<why>`, `super::device`'s
+/// `over_copy_counts`).
+fn over_cause_why(cause: rt::OverCause) -> &'static str {
+    match cause {
+        rt::OverCause::HostMemory => "host-memory",
+        rt::OverCause::HostMemoryRestore => "host-memory-restore",
+        rt::OverCause::DmaBuf => "dma-buf",
+        rt::OverCause::DmaBufs => "dma-bufs",
+        rt::OverCause::Dedicated => "dedicated",
+        rt::OverCause::Surface => "surface",
+        rt::OverCause::Spilled => "spilled",
+        rt::OverCause::Linear => "linear",
+        rt::OverCause::LinearFeatures => "linear-features",
+        rt::OverCause::Pitch => "pitch",
+        rt::OverCause::RenderReach => "render-reach",
+        rt::OverCause::Alignment => "alignment",
+        rt::OverCause::ImageMemory => "image-memory",
+        _ => "other-cause",
+    }
+}
+
 impl RtObj<RtBuffer> {
     /// The texture `sel` makes of `descriptor` over the buffer's bytes from `offset`, rows
     /// `bytes_per_row` apart (`super::texture::make_over`), which keeps what bytes of the buffer
@@ -2725,12 +2751,26 @@ impl RtObj<RtBuffer> {
         offset: u64,
         bytes_per_row: u64,
     ) -> Option<RtObj<RtTexture>> {
+        let rows = (offset, bytes_per_row);
+        self.texture_taking(sel, descriptor, rows, texture::STORAGE_BITS)
+    }
+
+    /// [`Self::texture`]'s, from `offset`, rows `bytes_per_row` apart, answering the buffer's
+    /// resource options' bits `taken` (its storage mode; a heap buffer's, its heap's modes,
+    /// `super::heap`), the descriptor's otherwise.
+    pub(super) fn texture_taking(
+        &self,
+        sel: &'static str,
+        descriptor: &RtObj<TextureFields>,
+        (offset, bytes_per_row): (u64, u64),
+        taken: u64,
+    ) -> Option<RtObj<RtTexture>> {
         // A deferred buffer's memory first: nil where rt refuses it, counted.
         let made = self.made(Some(MemoryFor::Texture))?;
         let over = |d: &rt::TextureDescriptor, index: Option<u32>| {
             made.new_texture(d, index, offset, bytes_per_row)
         };
-        let held = (self.options, texture::STORAGE_BITS);
+        let held = (self.options, taken);
         let in_buffer = InBuffer {
             bytes_per_row,
             offset,
@@ -2741,6 +2781,42 @@ impl RtObj<RtBuffer> {
         let texture = texture::make_over(&self.device, sel, &desc, held, over, diag, copied);
         self.lies_under(texture.as_ref(), &desc, offset, bytes_per_row);
         texture
+    }
+
+    /// rt's texture of `desc` over the buffer's bytes from `offset`, rows `bytes_per_row` apart,
+    /// in place alone, an image for views with no index of its own (rt's
+    /// `Buffer::new_texture_in_place` with none, reached through its views alone): the image under
+    /// the guest's textures over an IOSurface shape in place over its pages (reims-vgpu's
+    /// `surface_cache::shapes`, "In place"). Over host memory's import on a device of one memory,
+    /// rt's make moves the image home in a submission of its own and returns once it completed,
+    /// so the bytes the host wrote before the make and after its return are kept. Refused, with
+    /// no texture made and no copy counted, where rt would make the counted copy, its why the
+    /// copies' cause ([`over_cause_why`]); refused as "recording" while the process records,
+    /// whose stream holds no such make, and as "refused" where rt refuses it otherwise, counted
+    /// as rt's refusals are. Shaders reach it through its views alone, each at the guest's index:
+    /// it is never bound to a slot itself, as no guest texture is the image, only its views.
+    pub fn new_texture_in_place_for_views(
+        &self,
+        desc: &TextureDesc,
+        offset: u64,
+        bytes_per_row: u64,
+    ) -> Result<RtObj<RtTexture>, &'static str> {
+        if crate::recorder::on() {
+            return Err("recording");
+        }
+        let sel = "newTextureWithDescriptor:offset:bytesPerRow:";
+        let d = rt_texture_descriptor(desc).map_err(|_| "descriptor")?;
+        let made = self.made(Some(MemoryFor::Texture)).ok_or("memory")?;
+        let answer = made.new_texture_in_place(&d, None, offset, bytes_per_row);
+        if let Err(rt::Error::Refused(rt::Refusal::TextureNotInPlace { cause })) = &answer {
+            return Err(over_cause_why(*cause));
+        }
+        let options = desc.resource_options.unwrap_or(0);
+        let options = (options & !texture::STORAGE_BITS) | (self.options & texture::STORAGE_BITS);
+        let texture = texture::in_place_for_views(&self.device, sel, desc, options, answer)
+            .ok_or("refused")?;
+        self.lies_under(Some(&texture), desc, offset, bytes_per_row);
+        Ok(texture)
     }
 
     /// Notes that `texture`, where made, of `desc` from `offset`, rows `bytes_per_row` apart,
@@ -3401,8 +3477,14 @@ mod tests {
             destination_offset: 0,
             size: 64,
         };
-        assert_eq!(encoder.encode(on, copy), Ok(()));
-        assert_eq!(encoder.encode(on, BlitCmd::EndEncoding), Ok(()));
+        assert_eq!(
+            encoder.encode(on, copy),
+            Ok(crate::core::platform::Encoded::RECORDED)
+        );
+        assert_eq!(
+            encoder.encode(on, BlitCmd::EndEncoding),
+            Ok(crate::core::platform::Encoded::RECORDED)
+        );
         assert_eq!(commands.commit(on), Ok(()));
         assert_eq!(commands.wait_until_completed(on), Ok(()));
         assert_eq!(read(out.contents(), 64), [0xcd; 64]);
@@ -3598,9 +3680,15 @@ mod tests {
                         range: NsRange::new(0, fill),
                         value: 0x5a,
                     };
-                    assert_eq!(encoder.encode(on, cmd), Ok(()));
+                    assert_eq!(
+                        encoder.encode(on, cmd),
+                        Ok(crate::core::platform::Encoded::RECORDED)
+                    );
                 }
-                assert_eq!(encoder.encode(on, BlitCmd::EndEncoding), Ok(()));
+                assert_eq!(
+                    encoder.encode(on, BlitCmd::EndEncoding),
+                    Ok(crate::core::platform::Encoded::RECORDED)
+                );
                 assert_eq!(commands.commit(on), Ok(()));
                 commands
             };
@@ -3711,9 +3799,15 @@ mod tests {
         let encoder = commands.blit_encoder(on).expect("never a raise");
         let encoder = encoder.expect("a blit encoder");
         for cmd in cmds {
-            assert_eq!(encoder.encode(on, cmd), Ok(()));
+            assert_eq!(
+                encoder.encode(on, cmd),
+                Ok(crate::core::platform::Encoded::RECORDED)
+            );
         }
-        assert_eq!(encoder.encode(on, BlitCmd::EndEncoding), Ok(()));
+        assert_eq!(
+            encoder.encode(on, BlitCmd::EndEncoding),
+            Ok(crate::core::platform::Encoded::RECORDED)
+        );
         assert_eq!(commands.commit(on), Ok(()));
         assert_eq!(commands.wait_until_completed(on), Ok(()));
     }
@@ -4080,9 +4174,15 @@ mod tests {
                     destination_bytes_per_row: 16,
                     destination_bytes_per_image: 16 * height,
                 };
-                assert_eq!(encoder.encode(on, cmd), Ok(()));
+                assert_eq!(
+                    encoder.encode(on, cmd),
+                    Ok(crate::core::platform::Encoded::RECORDED)
+                );
             }
-            assert_eq!(encoder.encode(on, BlitCmd::EndEncoding), Ok(()));
+            assert_eq!(
+                encoder.encode(on, BlitCmd::EndEncoding),
+                Ok(crate::core::platform::Encoded::RECORDED)
+            );
             assert_eq!(made.commit(on), Ok(()));
             assert_eq!(made.wait_until_completed(on), Ok(()));
             assert_eq!(made.status(), CommandBufferStatus::COMPLETED);
@@ -4168,9 +4268,15 @@ mod tests {
                     destination_bytes_per_row: 16,
                     destination_bytes_per_image: 64,
                 };
-                assert_eq!(encoder.encode(on, cmd), Ok(()));
+                assert_eq!(
+                    encoder.encode(on, cmd),
+                    Ok(crate::core::platform::Encoded::RECORDED)
+                );
             }
-            assert_eq!(encoder.encode(on, BlitCmd::EndEncoding), Ok(()));
+            assert_eq!(
+                encoder.encode(on, BlitCmd::EndEncoding),
+                Ok(crate::core::platform::Encoded::RECORDED)
+            );
             assert_eq!(made.commit(on), Ok(()));
             assert_eq!(made.wait_until_completed(on), Ok(()));
             assert_eq!(made.status(), CommandBufferStatus::COMPLETED);
@@ -4367,9 +4473,15 @@ mod tests {
                 destination_offset: offset,
                 size: 64,
             };
-            assert_eq!(encoder.encode(on, copy), Ok(()));
+            assert_eq!(
+                encoder.encode(on, copy),
+                Ok(crate::core::platform::Encoded::RECORDED)
+            );
         }
-        assert_eq!(encoder.encode(on, BlitCmd::EndEncoding), Ok(()));
+        assert_eq!(
+            encoder.encode(on, BlitCmd::EndEncoding),
+            Ok(crate::core::platform::Encoded::RECORDED)
+        );
         assert_eq!(commands.commit(on), Ok(()));
         assert_eq!(commands.wait_until_completed(on), Ok(()));
         assert_eq!(read(out.contents(), 64), [0x11; 64]);
@@ -4539,9 +4651,15 @@ mod tests {
                 destination_offset: offset,
                 size: 64,
             };
-            assert_eq!(encoder.encode(on, copy), Ok(()));
+            assert_eq!(
+                encoder.encode(on, copy),
+                Ok(crate::core::platform::Encoded::RECORDED)
+            );
         }
-        assert_eq!(encoder.encode(on, BlitCmd::EndEncoding), Ok(()));
+        assert_eq!(
+            encoder.encode(on, BlitCmd::EndEncoding),
+            Ok(crate::core::platform::Encoded::RECORDED)
+        );
         assert_eq!(commands.commit(on), Ok(()));
         assert_eq!(commands.wait_until_completed(on), Ok(()));
         assert_eq!(read(out.contents(), 64), [0x33; 64]);
@@ -4626,9 +4744,15 @@ mod tests {
                 destination_offset: offset,
                 size: 64,
             };
-            assert_eq!(encoder.encode(on, copy), Ok(()));
+            assert_eq!(
+                encoder.encode(on, copy),
+                Ok(crate::core::platform::Encoded::RECORDED)
+            );
         }
-        assert_eq!(encoder.encode(on, BlitCmd::EndEncoding), Ok(()));
+        assert_eq!(
+            encoder.encode(on, BlitCmd::EndEncoding),
+            Ok(crate::core::platform::Encoded::RECORDED)
+        );
         assert_eq!(commands.commit(on), Ok(()));
         assert_eq!(commands.wait_until_completed(on), Ok(()));
         assert_eq!(read(out.contents(), 64), [0x5a; 64]);
@@ -4768,8 +4892,14 @@ mod tests {
                 destination_offset,
                 size,
             };
-            assert_eq!(encoder.encode(on, copy), Ok(()));
-            assert_eq!(encoder.encode(on, BlitCmd::EndEncoding), Ok(()));
+            assert_eq!(
+                encoder.encode(on, copy),
+                Ok(crate::core::platform::Encoded::RECORDED)
+            );
+            assert_eq!(
+                encoder.encode(on, BlitCmd::EndEncoding),
+                Ok(crate::core::platform::Encoded::RECORDED)
+            );
             assert_eq!(commands.commit(on), Ok(()));
             assert_eq!(commands.wait_until_completed(on), Ok(()));
         }
@@ -5163,9 +5293,15 @@ mod tests {
                 destination_offset,
                 size: 64,
             };
-            assert_eq!(encoder.encode(on, copy), Ok(()));
+            assert_eq!(
+                encoder.encode(on, copy),
+                Ok(crate::core::platform::Encoded::RECORDED)
+            );
         }
-        assert_eq!(encoder.encode(on, BlitCmd::EndEncoding), Ok(()));
+        assert_eq!(
+            encoder.encode(on, BlitCmd::EndEncoding),
+            Ok(crate::core::platform::Encoded::RECORDED)
+        );
         assert_eq!(commands.commit(on), Ok(()));
         // SAFETY: inside the test's memory.
         unsafe { page_at(page + 64).write_bytes(0x99, 8) };
@@ -5347,7 +5483,10 @@ mod tests {
         let encoder = commands.render_encoder(on, &pass).expect("never a raise");
         let encoder = encoder.expect("a render encoder");
         assert_eq!(counted(STORE_OUTS_CODE), store_outs + 1);
-        assert_eq!(encoder.encode(on, RenderCmd::EndEncoding), Ok(()));
+        assert_eq!(
+            encoder.encode(on, RenderCmd::EndEncoding),
+            Ok(crate::core::platform::Encoded::RECORDED)
+        );
         assert_eq!(commands.commit(on), Ok(()));
         assert_eq!(commands.wait_until_completed(on), Ok(()));
         assert_eq!(commands.status(), CommandBufferStatus::COMPLETED);
@@ -5468,9 +5607,17 @@ mod tests {
         let encoder = commands.compute_encoder(on).expect("never a raise");
         let encoder = encoder.expect("a compute encoder");
         for cmd in cmds {
-            assert_eq!(encoder.encode(on, cmd), Ok(()));
+            assert_eq!(
+                encoder
+                    .encode(on, cmd)
+                    .map(crate::core::platform::Encoded::go_on),
+                Ok(())
+            );
         }
-        assert_eq!(encoder.encode(on, ComputeCmd::EndEncoding), Ok(()));
+        assert_eq!(
+            encoder.encode(on, ComputeCmd::EndEncoding),
+            Ok(crate::core::platform::Encoded::RECORDED)
+        );
         assert_eq!(commands.commit(on), Ok(()));
         assert_eq!(commands.wait_until_completed(on), Ok(()));
     }
@@ -5817,6 +5964,55 @@ mod tests {
         }
     }
 
+    /// On the GPU the test holds: a command buffer made before a reset of the device began, whose
+    /// fill of a buffer over a copy of pages that the GPU's writes reach completes after it,
+    /// writes nothing back into the pages, counted (`super::super::copied`'s docs, "Not after a
+    /// reset"), and so does one made before the reset's end that completes after it; one made
+    /// after the reset ended merges its fill back as before.
+    #[test]
+    fn a_completion_after_a_reset_merges_nothing_back_on_vulkan() {
+        use super::super::copied::SKIPPED_AT_RESET_CODE;
+        use crate::core::platform::types::NsRange;
+
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let on = OnFault::Return;
+        let queue = device.new_command_queue().expect("a command queue");
+        let c = over_a_copy(&device, false);
+        // A fill of the copy's 64 bytes from 128 with `value`, `between` its command buffer's make
+        // and its encoding.
+        let fill = |value: u8, between: &dyn Fn()| {
+            let commands = queue.command_buffer(on).expect("never a raise");
+            let commands = commands.expect("a command buffer");
+            between();
+            let encoder = commands.blit_encoder(on).expect("never a raise");
+            let encoder = encoder.expect("a blit encoder");
+            let fill = BlitCmd::FillBuffer {
+                buffer: &c.buffer,
+                range: NsRange::new(128, 64),
+                value,
+            };
+            for cmd in [fill, BlitCmd::EndEncoding] {
+                assert_eq!(
+                    encoder.encode(on, cmd),
+                    Ok(crate::core::platform::Encoded::RECORDED)
+                );
+            }
+            assert_eq!(commands.commit(on), Ok(()));
+            assert_eq!(commands.wait_until_completed(on), Ok(()));
+        };
+        let skipped = counted(SKIPPED_AT_RESET_CODE);
+        fill(0x33, &|| device.reset_begins());
+        let filled = || read(c.pages.wrapping_add(128), 64);
+        assert_eq!(filled(), [0x11; 64], "merged back after the reset began");
+        fill(0x44, &|| device.reset_ends());
+        assert_eq!(filled(), [0x11; 64], "merged back after the reset ended");
+        assert_eq!(counted(SKIPPED_AT_RESET_CODE), skipped + 2);
+        fill(0x55, &|| {});
+        assert_eq!(filled(), [0x55; 64], "not merged back after the reset");
+        assert_eq!(counted(SKIPPED_AT_RESET_CODE), skipped + 2);
+    }
+
     /// On the GPU the test holds: a texture over a buffer over a copy whose GPU writes are
     /// dropped, of a pitch at rt's alignment for its format, lies in the copy's block in place,
     /// with no copy of rt's between the buffer and an image of its own (rt's over-copies), as the
@@ -5929,8 +6125,14 @@ mod tests {
                 assert_eq!(commands.add_completed_handler(on, see(name)), Ok(()));
                 let encoder = commands.blit_encoder(on).expect("never a raise");
                 let encoder = encoder.expect("a blit encoder");
-                assert_eq!(encoder.encode(on, cmd), Ok(()));
-                assert_eq!(encoder.encode(on, BlitCmd::EndEncoding), Ok(()));
+                assert_eq!(
+                    encoder.encode(on, cmd),
+                    Ok(crate::core::platform::Encoded::RECORDED)
+                );
+                assert_eq!(
+                    encoder.encode(on, BlitCmd::EndEncoding),
+                    Ok(crate::core::platform::Encoded::RECORDED)
+                );
                 assert_eq!(commands.commit(on), Ok(()));
                 commands
             };

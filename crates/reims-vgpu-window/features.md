@@ -259,10 +259,22 @@ Unset or unparsable values give the defaults below.
   began), as a game does that turns its camera by the mouse's motion, the
   pointer drives the guest's own mouse (`POINTER_MOTION`,
   docs/graphics-kext/design.md, "A pointer for games"), so the camera turns
-  however far the mouse moves, past the image's edge. A game's camera turns
-  by the absolute pointer for its first moves: measured, the pointer drove
-  the guest's mouse 57 ms after a move's first report, at its 8th report,
-  with reports 8 ms apart (Linux, an x86-64 macOS 26.7.2 guest). A cursor
+  however far the mouse moves, past the image's edge. Where the guest's kext
+  reports where its hidden cursor goes (`HIDDEN_PLACES`: an x86-64 guest's),
+  a hide counts only once that hidden cursor has followed the absolute
+  pointer to a new place, as a game's does ("The hidden cursor's place");
+  the cursor macOS hides while it records the guest's screen stays where it
+  was, so the pointer stays the absolute one through a recording, a game in
+  it included. A game's camera turns by the absolute pointer for its first
+  moves. Measured on Linux with an x86-64 macOS 26.7.2 guest, moves of 25
+  reports 8 ms apart: the pointer drove the guest's mouse on the hide's
+  second move, 17 to 381 ms after that move's first report, in 8 games of
+  8, never on its first; a game that shows its cursor and hides it again
+  needs two moves again after each hide, where a guest that reports no
+  hidden places needs one (the pointer drove its mouse 57 ms after a move's
+  first report, at its 8th report). Through a system recording it never
+  drove the guest's mouse, and macOS's Screen Sharing hid no cursor, so the
+  pointer stayed the absolute one through it too. A cursor
   hidden until the mouse moves, as macOS hides it while text is typed, shows
   at that first move, so the pointer never drives the guest's mouse for it
   and no move is lost. The window holds the
@@ -277,7 +289,8 @@ Unset or unparsable values give the defaults below.
   where it was held. The release chord, or Release Input on macOS, also keeps
   the absolute pointer until the guest next shows its cursor, captured again
   or not: the way out of a hide that is not a game's, such as macOS's while
-  the guest's screen is recorded or shared. So a player who presses it
+  it records the screen of a guest whose kext reports no hidden places (an
+  arm64 guest's). So a player who presses it
   mid-game gets the guest's mouse back only once the game shows its cursor and
   hides it again, and switching away and back does not bring it back sooner.
   Losing the keyboard keeps nothing: captured again in a game's hide, the
@@ -303,10 +316,16 @@ Unset or unparsable values give the defaults below.
   `test: reims-vgpu-graphics::device::tests::motion::a_guest_that_did_not_take_pointer_motion_gets_none`,
   `test: reims-vgpu-graphics::device::tests::motion::the_cursor_is_hidden_once_every_display_it_sees_hides_it`,
   `test: reims-vgpu-graphics::device::tests::motion::owed_motion_joins_and_a_press_never_does`,
+  `test: reims-vgpu-graphics::device::tests::motion::a_hide_whose_cursor_follows_the_tablet_is_a_games`,
+  `test: reims-vgpu-graphics::device::tests::motion::a_hide_whose_cursor_stays_put_under_the_tablet_is_no_games`,
+  `test: reims-vgpu-graphics::device::tests::motion::a_guest_that_reports_no_hidden_places_hides_as_before`,
+  `test: reims-vgpu::graphics::tests::displays::a_one_display_window_s_pointer_asks_where_the_hidden_cursor_goes`,
   `manual` (a game, or a probe that hides the cursor and reads its deltas:
   the camera turns past the image's edge; a drag on the desktop lands where
   the pointer is; typing in TextEdit hides the cursor, and the next move
-  shows it under the host's pointer, the guest's mouse never driven)
+  shows it under the host's pointer, the guest's mouse never driven; in an
+  x86-64 guest, the moves during a system recording and a Screen Sharing
+  session move the guest's cursor, the guest's mouse never driven)
 
 ## Keyboard
 
@@ -539,10 +558,11 @@ runtime's own device. The switches above apply, and `resolution=` too.
 - The window system: before the first window opens, its GPU is asked, with
   no window, whether it presents to the session's Wayland compositor, and
   where it does not, to its X server (Vulkan's per-platform
-  presentation-support questions). The windows open through Wayland where it
-  presents to the compositor, also where the compositor has no fifo-v1 and
-  SDL would take XWayland on its own; else through X11, XWayland's under a
-  Wayland compositor, where it presents to the X server (a laptop's NVIDIA
+  presentation-support questions). Where it presents to the compositor, SDL
+  picks the window system as it does on its own (Wayland, or XWayland where
+  the compositor has no fifo-v1); where it does not, the windows open through
+  X11, XWayland's under a Wayland compositor, where it presents to the X
+  server (a laptop's NVIDIA
   GPU beside the Intel GPU KWin composites on, in a user's report). Where it
   presents to neither, no window opens, the guest runs headless, and QEMU's
   stderr says so in a `reims-vgpu: no window:` line ("this GPU cannot show a
@@ -754,6 +774,14 @@ runtime's own device. The switches above apply, and `resolution=` too.
   `test: native::sdl_thread::input::closing_leaves_nothing_stuck`,
   `test: native::sdl_thread::sdl::a_close_the_person_asks_for_lifts_every_key_and_ends_capture`,
   `test: sdl::shell::a_close_sends_the_key_ups_and_ends_capture_before_it_asks`
+- On a Windows host, moving or sizing the window or opening its system menu
+  lifts every key and button held in the guest as it starts, capture kept,
+  rather than once the person lets go of the window or the menu.
+  `test: native::sdl_thread::input::a_modal_loop_s_start_leaves_nothing_stuck`,
+  `test: native::windows::moving_sizing_and_the_system_menu_start_modal_loops`,
+  `test: native::windows::the_hook_lets_sdl_handle_every_message`,
+  `manual` (on a Windows host's guest boot: hold a key in the guest, then drag
+  the title bar; the key's up reaches the guest as the drag starts)
 - Capture: a click in the image captures the keyboard and the pointer, and
   the window then grabs the keyboard, so the compositor's own shortcuts
   (Super, Alt+Tab) reach the guest, and holds the pointer over the image, as
@@ -820,9 +848,12 @@ runtime's own device. The switches above apply, and `resolution=` too.
   the host's arrow shows over the window, and a minimized window is
   restored and raised. Where the window draws no more (its GPU lost, or no
   swapchain), the question shows in SDL's message box instead: zenity's
-  where zenity is installed, else SDL's own X11 dialog. On Windows,
-  Reims-Go can handle the close in its own dialog with Shut down, Suspend
-  and Cancel. When the client handoff fails, SDL shows a task dialog the
+  where zenity is installed, else SDL's own X11 dialog. zenity's question
+  is a window of another process, which the window does not own, so the
+  display's end (the guest's own shutdown, the host's stop) ends it, as
+  Cancel, and none stays on the screen after the VM. On Windows, Reims-Go
+  can handle the close in its own dialog with Shut down, Suspend and
+  Cancel. When the client handoff fails, SDL shows a task dialog the
   window owns, Turn Off left of Cancel. Turn Off asks the host
   to end the VM; Cancel, or the question dismissed, leaves the window and
   the VM running, nothing held in the guest and the input released. From
@@ -852,6 +883,8 @@ runtime's own device. The switches above apply, and `resolution=` too.
   `test: reims-vgpu::graphics::sink::the_window_s_overlay_is_drawn_over_everything_in_a_pass_of_its_own`,
   `test: native::sdl_thread::sdl::the_question_s_default_is_cancel`,
   `test: native::sdl_thread::sdl::an_answer_is_turn_off_only_by_its_button`,
+  `test: native::sdl_thread::sdl::the_display_s_end_ends_its_question_s_zenity`,
+  `test: native::sdl_thread::sdl::a_child_is_told_by_its_parent_and_its_name`,
   `manual` (the question on Wayland without zenity, X11 and Windows;
   Cancel, then Turn Off)
 - A GPU the driver reports lost, which the library makes no new device for:

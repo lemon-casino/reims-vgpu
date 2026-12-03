@@ -60,9 +60,11 @@
 //!   `nMaxWidth` by `nMaxHeight` and `nMaxMBCount`, as the decoder's make checks them) is refused
 //!   at its start ([`declines`]), and the guest decodes the stream in software.
 //!   - **VP9** decodes there alone, profile 0 where NVDEC decodes VP9 at 8 bits and profile 2
-//!     where it does at 10 ([`vp9_caps`]), each sample a frame or a superframe whole, and lands as
-//!     H.264's and HEVC's 4:2:0 pictures do. Its caps entry, codec 3, is skipped by an x86
-//!     guest's kexts, and no device session takes it.
+//!     where it does at 10 ([`vp9_caps`]), and profile 2 at 12 bits where NVDEC's caps of VP9 at
+//!     12 bits say it decodes the stream at its size, as HEVC's range extensions are checked
+//!     ([`declines_vp9`]). Each sample, a frame or a superframe whole, decodes and lands as H.264's
+//!     and HEVC's 4:2:0 pictures do, a 12-bit one as P016 into `tv20`/`tf20`. Its caps entry,
+//!     codec 3, is skipped by an x86 guest's kexts, and no device session takes it.
 //!   - **HEVC's range extensions**, the codec crate's 4:2:0, 4:2:2 and 4:4:4 at 8, 10 and 12
 //!     bits, have a paravirtual session where NVDEC's caps say it decodes HEVC at the stream's
 //!     chroma format and depth into the output the decoder makes (NV12 or P016; NV16 or P216;
@@ -85,7 +87,9 @@
 //!     past 8 bits, which the kernel does not take, the picture is read back and interleaved by
 //!     the CPU (counted as `video-pictures-cpu-converted`), the reason logged once a decoder: a
 //!     scratch the device or CUDA does not make, which the decoder does not ask again, no buffer
-//!     over the surface, a plane off a 32-bit word, the kernel's pipeline refused.
+//!     over the surface, a plane off a 32-bit word, the kernel's pipeline refused, a command of
+//!     the pass or of a new scratch's zero fill that the platform refused (`gather::zero_fill`),
+//!     which keeps no scratch, for the next picture to make one again.
 //! - **VideoToolbox's paravirtual encoders** (`encode`'s `guest`): an arm64 guest's encode, of
 //!   each codec NVENC encodes a profile of, on an NVENC encoder of its own, each source frame read
 //!   from the IOSurface its kext lent: copied by the GPU into memory NVENC reads, as an x86
@@ -126,7 +130,7 @@ use super::decode::{
     GraphicsVideo, GraphicsVideoSession, GuestDecoder, GuestEncoder, GuestOutput, PlanePages,
 };
 use super::decode_sizes::DecodeSizes;
-use super::gather::{GatherPipeline, Gatherer, Planar, gathers};
+use super::gather::{GatherPipeline, Gatherer, Planar, Unzeroed, gathers};
 use super::video_host::{
     BackendError, CONVERTED_CODE, DecodeOutput, Extent, Failed, HostDecoder, HostEncodeSession,
     HostPicture, HostVideoSession, Landing, OutputPlane, SourcePlane, picture_error,
@@ -620,14 +624,30 @@ fn vp9_caps(
     Some(entry)
 }
 
-/// Why NVDEC's decoders take none of `stream`'s pictures, a VP9 stream, by VP9's `caps`
-/// ([`vp9_caps`]), which list profile 0 and profile 2 at 10 bits, 4:2:0, alone: a profile, depth or
-/// chroma format they lack, as profiles 1 and 3 and 12 bits are, or a size outside theirs; `None`
-/// where they take it.
-fn declines_vp9(caps: Option<&RgfxVideoCodecCaps>, stream: &Stream) -> Option<String> {
+/// Why NVDEC's decoders take none of `stream`'s pictures, a VP9 stream: where the arm lists a VP9
+/// decoder (`caps`, [`vp9_caps`], which list profile 0 and profile 2 at 10 bits, 4:2:0), a profile
+/// 2 stream at 12 bits, 4:2:0, by `nvdec`, NVDEC's caps of VP9 at 12 bits, which are to say it
+/// decodes it into P016 at its size ([`declines_by`]); any other by `caps`: a profile, depth or
+/// chroma format they lack, as profiles 1 and 3 are, or a size outside theirs; `None` where they
+/// take it.
+fn declines_vp9(
+    caps: Option<&RgfxVideoCodecCaps>,
+    nvdec: CapsOf<'_>,
+    stream: &Stream,
+) -> Option<String> {
     let Some(caps) = caps else {
         return Some(format!("{NAME} does not decode VP9"));
     };
+    if (stream.profile, stream.luma_bits, stream.chroma_format_idc) == (2, 12, 1) {
+        let (chroma, bits) = (ChromaFormat::Yuv420, 12);
+        return declines_by(
+            nvdec(NvdecCodec::Vp9, chroma, bits),
+            "VP9 profile 2",
+            chroma,
+            bits,
+            stream,
+        );
+    }
     let profile = match (stream.profile, stream.luma_bits, stream.chroma_format_idc) {
         (0, 8, 1) => RGFX_VIDEO_VP9_PROFILE_0,
         (2, 10, 1) => RGFX_VIDEO_VP9_PROFILE_2,
@@ -782,18 +802,18 @@ impl<P: Platform> GraphicsVideo<P> for Shared<P> {
     /// 4:2:0 streams of Main and Main 10, and HEVC's range extensions where NVDEC decodes them,
     /// by NVDEC's own caps ([`declines`]); AV1's at the depths and sizes its caps list
     /// (`super::av1::declines`); and VP9's where NVDEC decodes the stream's profile at its depth
-    /// and size ([`declines_vp9`]).
+    /// and size, profile 2 at 12 bits by NVDEC's own caps too ([`declines_vp9`]).
     fn guest_declines(&self, codec: u32, stream: &Stream) -> Option<String> {
         if codec == HOST_VIDEO_CODEC_AV1 {
             return super::av1::declines(NAME, self.0.av1, stream);
-        }
-        if codec == RGFX_VIDEO_CODEC_VP9 {
-            return declines_vp9(self.0.vp9.as_ref(), stream);
         }
         let gpu = &self.0.gpu;
         let caps = |codec, chroma, bits| {
             decode_capabilities(gpu, codec, chroma, bits).map_err(|error| error.to_string())
         };
+        if codec == RGFX_VIDEO_CODEC_VP9 {
+            return declines_vp9(self.0.vp9.as_ref(), &caps, stream);
+        }
         declines(&caps, codec, stream)
     }
 }
@@ -1152,14 +1172,15 @@ impl<P: Platform> Scratch<P> {
 
 impl<P: Platform> Gathers<P> {
     /// Makes the decoder's scratch for a picture of `width` by `height`, where it has none as
-    /// large (module doc): `Err` says why none is made.
-    fn scratch_for(&mut self, (width, height): (u32, u32)) -> Result<(), String> {
+    /// large (module doc): `Ok(Some)` says why the platform refused its zeros, none kept, for the
+    /// next picture's ask to make one again; `Err` says why none is made.
+    fn scratch_for(&mut self, (width, height): (u32, u32)) -> Result<Option<String>, String> {
         let (pitch, rows) = (
             u64::from(width).next_multiple_of(SCRATCH_PITCH),
             u64::from(height),
         );
         if (self.scratch.as_ref()).is_some_and(|s| s.pitch >= pitch && s.rows >= rows) {
-            return Ok(());
+            return Ok(None);
         }
         let (pitch, rows) = match self.scratch.take() {
             Some(kept) => (kept.pitch.max(pitch), kept.rows.max(rows)),
@@ -1179,9 +1200,11 @@ impl<P: Platform> Gathers<P> {
             Ok(None) => return Err("the device makes no exportable scratch".to_owned()),
             Err(raise) => return Err(format!("an exportable scratch's make: {raise}")),
         };
-        self.gatherer
-            .zero(&buffer, length)
-            .map_err(|why| format!("the scratch's {why}"))?;
+        match self.gatherer.zero(&buffer, length) {
+            Ok(()) => {}
+            Err(Unzeroed::Refused(why)) => return Ok(Some(format!("the scratch's {why}"))),
+            Err(Unzeroed::Failed(why)) => return Err(format!("the scratch's {why}")),
+        }
         let import = Arc::new(import::<P>(&buffer, &self.gpu)?);
         self.scratch = Some(Scratch {
             buffer,
@@ -1189,7 +1212,7 @@ impl<P: Platform> Gathers<P> {
             pitch,
             rows,
         });
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -1351,9 +1374,13 @@ impl<P: Platform> NvGuestDecoder<P> {
         // What the write takes of the crop, as its read back does.
         let (_, _, crop_width, crop_height) = picture.crop();
         let crop = (size.0.min(crop_width), size.1.min(crop_height));
-        if let Err(why) = route.scratch_for(crop) {
-            self.gathers = Err(why.clone());
-            return Ok(Err(why));
+        match route.scratch_for(crop) {
+            Ok(None) => {}
+            Ok(Some(refused)) => return Ok(Err(refused)),
+            Err(why) => {
+                self.gathers = Err(why.clone());
+                return Ok(Err(why));
+            }
         }
         let Some(scratch) = &route.scratch else {
             return Ok(Err("no scratch".to_owned()));

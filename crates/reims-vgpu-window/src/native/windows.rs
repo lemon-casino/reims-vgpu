@@ -41,6 +41,16 @@
 //!   so until it hides at the display's end: Microsoft's documentation of the call says the
 //!   taskbar then goes to the bottom of the z-order while the window is active, and that taking
 //!   the mark away leaves the window to the shell's own detection.
+//! - **Modal loops.** Moving or sizing the window, or opening its system menu, runs a modal loop
+//!   of Windows' inside the window's message (`WM_ENTERSIZEMOVE`, `WM_ENTERMENULOOP`), which holds
+//!   the UI thread until the loop ends. SDL lifts the keys it holds as the loop starts
+//!   (`SDL_ResetKeyboard`), but queues their ups, which reach the window's input only once the
+//!   loop ends, so a key held in the guest stayed held there through the loop (read from SDL
+//!   3.4.18's code, `WIN_WindowProc`). SDL calls its message hook (`SDL_SetWindowsMessageHook`,
+//!   set as its video starts, [`hook_messages`]) with either message before its reset, and the
+//!   hook has the window's input lift every key and button it holds and send their ups at once
+//!   (`super::sdl_thread::sdl::modal_loop_started`); SDL's own ups then send nothing. SDL handles
+//!   every message as it would without the hook.
 //! - **An arranged window** ([`is_arranged`]): one Windows snapped to a side or a corner of its
 //!   screen, or stretched to the screen's height, keeps the size Windows gave it, as a maximized
 //!   one does (`super::sdl_thread::sdl::fit_offered`). Windows tells it by `IsWindowArranged`,
@@ -612,8 +622,8 @@ mod tests {
         );
     }
 
-    /// Moving or sizing the window and its system menu start a modal loop; the loops' ends and
-    /// other messages start none.
+    /// Moving or sizing the window and its system menu start a modal loop (the module doc); the
+    /// loops' ends and other messages start none.
     #[test]
     fn moving_sizing_and_the_system_menu_start_modal_loops() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -626,7 +636,8 @@ mod tests {
         }
     }
 
-    /// The unified message hook lets SDL handle modal-loop starts and normal key events.
+    /// The unified message hook lets SDL handle every message, a modal loop's start over a window
+    /// that is none of the library's among them.
     #[test]
     fn the_hook_lets_sdl_handle_every_message() {
         use windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;

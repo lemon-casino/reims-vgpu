@@ -50,6 +50,7 @@
 #import "RgfxLibraryFile.h"
 #import "RgfxMetalError.h"
 #import "RgfxPipelineReflection.h"
+#import "RgfxProtectionAsks.h"
 #import "RgfxRasterizationRateMap.h"
 #import "RgfxRenderPipelineState.h"
 #include <set>
@@ -1058,6 +1059,74 @@ void test_device_heaps_answer_as_metal()
 			CHECK(make(0, MTLStorageModePrivate, type, 0x10000) == nil);
 			CHECK(make(0x10001, MTLStorageModePrivate, type, 0x10000) == nil);
 		}
+		CHECK(ringEmpty(fx.ring));
+	}
+	drainRing(fx.ring);
+}
+
+// A make whose descriptor asks for protection options is noted, a diagnostic
+// (RgfxProtectionAsks.h): each ask counted by its kind of make, none where the descriptor asks for
+// none, and the make answering as it does without them: a heap made and created on the wire as one
+// without them, and a texture placed in an automatic heap nil, as without them.
+static void test_protection_asks_are_noted_and_change_nothing()
+{
+	Fixture fx;
+	const SEL set = NSSelectorFromString(@"setProtectionOptions:");
+	auto protect = [&](id d, uint64_t options) {
+		CHECK([d respondsToSelector:set]);
+		if ([d respondsToSelector:set])
+			((void (*)(id, SEL, uint64_t))objc_msgSend)(d, set, options);
+	};
+	const uint64_t textures = rgfxProtectionAsks(RgfxProtectionMake::texture);
+	const uint64_t heaps = rgfxProtectionAsks(RgfxProtectionMake::heap);
+	const uint64_t surfaces = rgfxProtectionAsks(RgfxProtectionMake::surfaceTexture);
+	@autoreleasepool {
+		MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+		hd.size = 0x1000;
+		hd.storageMode = MTLStorageModePrivate;
+		hd.type = MTLHeapTypeAutomatic;
+		auto make = [&]() {
+			return [RgfxHeap heapForDeviceWithDescriptor:hd
+			                                   maxLength:0x10000
+			                                      region:nullptr
+			                                        pool:nullptr
+			                                      device:nil
+			                                  serializer:&fx.ser];
+		};
+		RgfxHeap *plain = make();
+		CHECK(plain != nil);
+		const RgfxHeapCreate plainCreate =
+		    expectMessage<RgfxHeapCreate>(fx.ring, RGFX_CMD_HEAP_CREATE);
+		CHECK(rgfxProtectionAskedOf(hd) == 0);
+		CHECK(rgfxProtectionAsks(RgfxProtectionMake::heap) == heaps);
+		protect(hd, 2);
+		CHECK(rgfxProtectionAskedOf(hd) == 2);
+		RgfxHeap *asked = make();
+		CHECK(asked != nil);
+		const RgfxHeapCreate askedCreate =
+		    expectMessage<RgfxHeapCreate>(fx.ring, RGFX_CMD_HEAP_CREATE);
+		CHECK(askedCreate.size_bytes == plainCreate.size_bytes);
+		CHECK(askedCreate.options == plainCreate.options);
+		CHECK(askedCreate.heap_type == plainCreate.heap_type);
+		CHECK(rgfxProtectionAsks(RgfxProtectionMake::heap) == heaps + 1);
+		RgfxHeap *again = make();
+		CHECK(again != nil);
+		(void)expectMessage<RgfxHeapCreate>(fx.ring, RGFX_CMD_HEAP_CREATE);
+		CHECK(rgfxProtectionAsks(RgfxProtectionMake::heap) == heaps + 2);
+
+		MTLTextureDescriptor *td =
+		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+		                                                       width:16
+		                                                      height:16
+		                                                   mipmapped:NO];
+		td.storageMode = MTLStorageModePrivate;
+		CHECK([plain newTextureWithDescriptor:td offset:0] == nil);
+		CHECK(rgfxProtectionAsks(RgfxProtectionMake::texture) == textures);
+		protect(td, 0x10);
+		CHECK([plain newTextureWithDescriptor:td offset:0] == nil);
+		CHECK(rgfxProtectionAsks(RgfxProtectionMake::texture) == textures + 1);
+		CHECK(rgfxProtectionAsks(RgfxProtectionMake::heap) == heaps + 2);
+		CHECK(rgfxProtectionAsks(RgfxProtectionMake::surfaceTexture) == surfaces);
 		CHECK(ringEmpty(fx.ring));
 	}
 	drainRing(fx.ring);
@@ -2783,11 +2852,15 @@ static void rateMapDiesCase(Fixture &fx, const char *name);
 
 // The cases checkDies runs, each in a process of its own: each ends the process where it should,
 // else it answers 0, which its check fails.
+static void unspecialisedPipelineDies(Fixture &fx, const char *name); // below
+
 static int dies_case(const char *name)
 {
 	signal(SIGABRT, [](int) { _exit(kAborted); });
 	Fixture fx;
 	@autoreleasepool {
+	if (std::strncmp(name, "pipeline-unspecialised-", 23) == 0)
+		unspecialisedPipelineDies(fx, name + 23);
 	for (const SurfaceCase &c : kSurfaceCases) {
 		if (std::strcmp(name, c.name) != 0)
 			continue;
@@ -2919,6 +2992,28 @@ static int dies_case(const char *name)
 		desc.mipmapLevelCount = 2;
 		(void)[buf newTextureWithDescriptor:desc offset:0 bytesPerRow:64];
 	}
+	// linear-texture-levels: the same descriptor of 3 levels by the linear SPI.
+	if (std::strcmp(name, "linear-texture-levels") == 0) {
+		std::vector<uint8_t> memory(4096, 0);
+		RgfxBuffer *buf =
+		    [RgfxBuffer bufferOverHostMemoryWithContents:memory.data()
+		                                    regionOffset:0x10000
+		                                          length:memory.size()
+		                                         options:MTLResourceStorageModeShared
+		                                     deallocator:nil
+		                                          device:nil
+		                                      serializer:&fx.ser];
+		MTLTextureDescriptor *desc =
+		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+		                                                       width:16
+		                                                      height:16
+		                                                   mipmapped:NO];
+		desc.mipmapLevelCount = 3;
+		(void)[(id<RgfxMetalBufferInternals>)buf newLinearTextureWithDescriptor:desc
+		                                                                 offset:0
+		                                                            bytesPerRow:64
+		                                                          bytesPerImage:0];
+	}
 	// buffer-texture-buffer-rows-0: a texture buffer of 4 RGBA32Float texels over a buffer, by the
 	// public form, with rows of 0 bytes.
 	if (std::strcmp(name, "buffer-texture-buffer-rows-0") == 0) {
@@ -2937,6 +3032,52 @@ static int dies_case(const char *name)
 		                                                 resourceOptions:MTLResourceStorageModeShared
 		                                                           usage:MTLTextureUsageShaderRead];
 		(void)[buf newTextureWithDescriptor:desc offset:0 bytesPerRow:0];
+	}
+	// buffer-texture-buffer-rows-63, buffer-texture-rows-short, linear-texture-rows-short,
+	// linear-array-rows-short: rows of fewer bytes than their texels': a texture buffer of 4
+	// RGBA32Float texels with rows of 63 bytes, by the public form; a 256 x 4 RGBA8Unorm 2D texture
+	// with rows of 512 bytes by the public form and by the linear SPI; and a 256 x 4 x 2 linear 2D
+	// array of it.
+	if (std::strcmp(name, "buffer-texture-buffer-rows-63") == 0 ||
+	    std::strcmp(name, "buffer-texture-rows-short") == 0 ||
+	    std::strcmp(name, "linear-texture-rows-short") == 0 ||
+	    std::strcmp(name, "linear-array-rows-short") == 0) {
+		std::vector<uint8_t> memory(0x4000, 0);
+		RgfxBuffer *buf =
+		    [RgfxBuffer bufferOverHostMemoryWithContents:memory.data()
+		                                    regionOffset:0x10000
+		                                          length:memory.size()
+		                                         options:MTLResourceStorageModeShared
+		                                     deallocator:nil
+		                                          device:nil
+		                                      serializer:&fx.ser];
+		if (std::strcmp(name, "buffer-texture-buffer-rows-63") == 0) {
+			MTLTextureDescriptor *desc = [MTLTextureDescriptor
+			    textureBufferDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
+			                                     width:4
+			                           resourceOptions:MTLResourceStorageModeShared
+			                                     usage:MTLTextureUsageShaderRead];
+			(void)[buf newTextureWithDescriptor:desc offset:0 bytesPerRow:63];
+			return 0;
+		}
+		MTLTextureDescriptor *desc =
+		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+		                                                       width:256
+		                                                      height:4
+		                                                   mipmapped:NO];
+		desc.storageMode = MTLStorageModeShared;
+		if (std::strcmp(name, "buffer-texture-rows-short") == 0) {
+			(void)[buf newTextureWithDescriptor:desc offset:0 bytesPerRow:512];
+			return 0;
+		}
+		if (std::strcmp(name, "linear-array-rows-short") == 0) {
+			desc.textureType = MTLTextureType2DArray;
+			desc.arrayLength = 2;
+		}
+		(void)[(id<RgfxMetalBufferInternals>)buf newLinearTextureWithDescriptor:desc
+		                                                                 offset:0
+		                                                            bytesPerRow:512
+		                                                          bytesPerImage:2048];
 	}
 	// buffer-texture-buffer-wide: a texture buffer of 2^28 + 1 R8Sint texels over a 4096-byte buffer,
 	// by the public form.
@@ -3181,6 +3322,64 @@ static int dies_case(const char *name)
 		(void)meshState(fx, m, nullptr);
 	}
 	const NSRange one = NSMakeRange(0, 1);
+	if (std::strcmp(name, "view-linear-array-slices") == 0) {
+		// A linear 2D array of 3 BGRA8 slices of 4 x 3, rows 32 bytes apart, and a view of its
+		// slices 1 and 2.
+		std::vector<uint8_t> mem(0x10000, 0);
+		RgfxBuffer *buf = [RgfxBuffer bufferOverHostMemoryWithContents:mem.data()
+		                                                  regionOffset:0x10000
+		                                                        length:0x1000
+		                                                       options:MTLResourceStorageModeShared
+		                                                   deallocator:nil
+		                                                        device:nil
+		                                                    serializer:&fx.ser];
+		MTLTextureDescriptor *desc =
+		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+		                                                       width:4
+		                                                      height:3
+		                                                   mipmapped:NO];
+		desc.textureType = MTLTextureType2DArray;
+		desc.arrayLength = 3;
+		desc.storageMode = MTLStorageModeShared;
+		id<MTLTexture> tex = [(id<RgfxMetalBufferInternals>)buf newLinearTextureWithDescriptor:desc
+		                                                                              offset:128
+		                                                                         bytesPerRow:32
+		                                                                       bytesPerImage:0];
+		if (tex == nil)
+			return 0;
+		(void)[tex newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm
+		                             textureType:MTLTextureType2DArray
+		                                  levels:one
+		                                  slices:NSMakeRange(1, 2)];
+	}
+	// view-linear-array-format: the same array, and a view of its every slice named by an sRGB
+	// pixel format alone.
+	if (std::strcmp(name, "view-linear-array-format") == 0) {
+		std::vector<uint8_t> mem(0x10000, 0);
+		RgfxBuffer *buf = [RgfxBuffer bufferOverHostMemoryWithContents:mem.data()
+		                                                  regionOffset:0x10000
+		                                                        length:0x1000
+		                                                       options:MTLResourceStorageModeShared
+		                                                   deallocator:nil
+		                                                        device:nil
+		                                                    serializer:&fx.ser];
+		MTLTextureDescriptor *desc =
+		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+		                                                       width:4
+		                                                      height:3
+		                                                   mipmapped:NO];
+		desc.textureType = MTLTextureType2DArray;
+		desc.arrayLength = 3;
+		desc.storageMode = MTLStorageModeShared;
+		desc.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+		id<MTLTexture> tex = [(id<RgfxMetalBufferInternals>)buf newLinearTextureWithDescriptor:desc
+		                                                                              offset:128
+		                                                                         bytesPerRow:32
+		                                                                       bytesPerImage:0];
+		if (tex == nil)
+			return 0;
+		(void)[tex newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+	}
 	if (std::strcmp(name, "view-no-format") == 0)
 		viewOf(MTLPixelFormatInvalid, MTLTextureType2DArray, one, one, false);
 	if (std::strcmp(name, "view-format-class") == 0)
@@ -3307,6 +3506,17 @@ void test_metal_ended_views_end_the_process()
 	          (kWhere + "newSliceRange.length(4) must be a multiple of (6).\n'").c_str());
 }
 
+// A view of a range of more than one slice of a linear 2D array over a buffer ends the process, as
+// Metal asserts at it on the M3 Max and an M4 (`sliceRange.length == 1`, measured by
+// metal2vulkan), sending nothing; so does a view of its every slice named by a pixel format
+// alone, its own, its sRGB twin or another of its size, as the M3 Max asserts there too
+// (oracle_aborts array.view.*, dgpu-oracle.md Q52).
+void test_linear_array_slice_views_end_the_process()
+{
+	checkDies("view-linear-array-slices", "newTextureView: failed assertion `sliceRange.length == 1'");
+	checkDies("view-linear-array-format", "newTextureView: failed assertion `sliceRange.length == 1'");
+}
+
 // On a device that answers as an Apple GPU, a view in no format goes on, as the M3 Max under
 // macOS 27.0.1 answers nil for it (oracle_bundle Apple view.noformat), and its creator answers
 // nil; the view's other rules end the process as on the x86 Macs, in their words (view.class,
@@ -3363,14 +3573,18 @@ void test_memoryless_icb_ends_the_process()
 	checkDies("icb-memoryless", "an indirect command buffer cannot be Memoryless (storageMode 3)");
 }
 
-// A texture of more than one level over a buffer's bytes (the public
-// newTextureWithDescriptor:offset:bytesPerRow:) ends the process with Metal's words, as Metal
-// does on the AMD, the Intel and the M3 GPU (docs/graphics-kext/dgpu-oracle.md, Q11).
+// A texture of more than one level over a buffer's bytes, by the public
+// newTextureWithDescriptor:offset:bytesPerRow: and by the linear SPI, ends the process with
+// Metal's words, as Metal does on the AMD, the Intel and the M3 GPU
+// (docs/graphics-kext/dgpu-oracle.md, Q11 and Q52), sending nothing.
 void test_mipmapped_buffer_texture_ends_the_process()
 {
 	checkDies("buffer-texture-levels",
 	          "_mtlValidateStrideTextureParameters: failed assertion `Texture Descriptor "
 	          "Validation\nLinear texture: cannot be mipmapped, mipmapLevelCount (2) disallowed\n'");
+	checkDies("linear-texture-levels",
+	          "_mtlValidateStrideTextureParameters: failed assertion `Texture Descriptor "
+	          "Validation\nLinear texture: cannot be mipmapped, mipmapLevelCount (3) disallowed\n'");
 }
 
 // A texture over a buffer's bytes of a type the form does not make ends the process with
@@ -3426,8 +3640,10 @@ void test_buffer_texture_types_end_the_process()
 
 // A texture buffer over a buffer's bytes by the public form is made, at any offset, with rows of at
 // least its texels' bytes, its create carrying its type, offset and rows to the host; fewer bytes
-// a row answer nil, posting nothing, and none end the process with Metal's words, as the AMD 5300M
-// answers (measured under macOS 26.7.1, a scratch probe; dgpu-oracle.md Q11). One whose texels run
+// a row, 0 among them, end the process with Metal's words, as the AMD 5300M, the Intel 630 and the
+// M3 Max end it (oracle_aborts tbuf.rows.512 and .0; dgpu-oracle.md Q52), and so do a 2D
+// texture's by the public form and the linear SPI and a linear 2D array's, as the Intel and the M3
+// end them, where the AMD answers nil (public.rows, linear.rows, array.rows). One whose texels run
 // past the buffer's bytes is made and posts its create, as both Macs and the M3 Max make it, and
 // the host's platform makes it too; one past an Apple GPU's allocation of a buffer of 16 KiB or
 // more is nil, posting nothing, as the M3 Max and the host's platform answer it.
@@ -3436,6 +3652,15 @@ void test_buffer_texture_buffers()
 	checkDies("buffer-texture-buffer-rows-0",
 	          "_mtlValidateStrideTextureParameters: failed assertion `Texture Descriptor Validation\nLinear "
 	          "texture: bytesPerRow (0) must be greater or equal to (64) bytes\n'");
+	checkDies("buffer-texture-buffer-rows-63",
+	          "_mtlValidateStrideTextureParameters: failed assertion `Texture Descriptor Validation\nLinear "
+	          "texture: bytesPerRow (63) must be greater or equal to (64) bytes\n'");
+	for (const char *dies :
+	     {"buffer-texture-rows-short", "linear-texture-rows-short", "linear-array-rows-short"}) {
+		checkDies(dies, "_mtlValidateStrideTextureParameters: failed assertion `Texture Descriptor "
+		                "Validation\nLinear texture: bytesPerRow (512) must be greater or equal to "
+		                "(1024) bytes\n'");
+	}
 	// Past 2^28 texels it ends the process at the descriptor's validation, as every Mac measured
 	// does at each creator (oracle_texdesc --texbuf, Q24).
 	checkDies("buffer-texture-buffer-wide",
@@ -3501,8 +3726,6 @@ void test_buffer_texture_buffers()
 			}
 			CHECK([buf newTextureWithDescriptor:desc offset:16 bytesPerRow:4096] != nil);
 			drainRing(fx.ring);
-			CHECK([buf newTextureWithDescriptor:desc offset:0 bytesPerRow:63] == nil);
-			CHECK([buf newTextureWithDescriptor:desc offset:0 bytesPerRow:1] == nil);
 			// At the buffer's end it is made; past its 64 KiB, its allocation, nil.
 			CHECK([made count] == 3);
 			id<MTLTexture> last = [buf newTextureWithDescriptor:desc offset:memory.size() - 64 bytesPerRow:64];
@@ -4340,6 +4563,38 @@ void test_texture_descriptor_validation_as_the_x86_macs()
 	}
 	for (const auto &c : kCreatorCases)
 		checkDies(c.name, c.words);
+}
+
+// The device's texture creator answers nil for RGBA16Float_XR (556) past the validation, which
+// lets it through, as the AMD 5300M answers at 1, 4 and 8 samples and the M3 Max at 1 and 4
+// (oracle_shtex formats): on the x86 Macs' rules and on an Apple GPU's alike, for no other format.
+void test_device_makes_no_rgba16float_xr_texture()
+{
+	auto ofSamples = [](NSUInteger samples) {
+		MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+		d.pixelFormat = static_cast<MTLPixelFormat>(556);
+		d.textureType = samples > 1 ? MTLTextureType2DMultisample : MTLTextureType2D;
+		d.sampleCount = samples;
+		d.width = 64;
+		d.height = 64;
+		d.storageMode = MTLStorageModePrivate;
+		d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+		return d;
+	};
+	id<MTLDevice> apple = (id<MTLDevice>)[RgfxAppleFamilyDevice new];
+	for (NSUInteger samples : {1, 4, 8}) {
+		rgfxEndAtInvalidTextureDescriptor(ofSamples(samples));
+		g_checks++;
+	}
+	for (NSUInteger samples : {1, 4}) {
+		rgfxEndAtInvalidTextureDescriptor(ofSamples(samples), apple);
+		g_checks++;
+	}
+	CHECK(rgfxDeviceMakesNoTextureOfFormat(556));
+	CHECK(!rgfxDeviceMakesNoTextureOf(ofSamples(1), nil) &&
+	      !rgfxDeviceMakesNoTextureOf(ofSamples(1), apple));
+	for (uint64_t f : {0, 1, 80, 115, 550, 551, 552, 553, 554, 555, 557, 263, 65535})
+		CHECK(!rgfxDeviceMakesNoTextureOfFormat(f));
 }
 
 // gpuCoreCount is answered by an Apple GPU's device alone, as the M3 Max answers it: an arm64
@@ -10575,12 +10830,65 @@ void test_async_creates_keep_what_they_use()
 	CHECK(weak == nil);
 }
 
+// pipeline-unspecialised-KIND: a pipeline of a function made by name that declares a required
+// constant: compute (KIND compute), render (vertex, fragment), mesh (mesh, its mesh function
+// marked so), and a binary archive's add of the compute one (archive).
+static void unspecialisedPipelineDies(Fixture &fx, const char *kind)
+{
+	const std::vector<uint8_t> bytes = metallibOf({
+	    { "vtx", 0, { { "k", 29, 0, true } } },
+	    { "frg", 1, { { "k", 29, 0, true } } },
+	    { "knl", 2, { { "k", 29, 0, true } } },
+	    { "plain_vtx", 0, {} },
+	    { "plain_frg", 1, {} },
+	});
+	uint32_t status = 0;
+	RgfxLibrary *lib = [RgfxLibrary libraryWithData:bytes.data()
+	                                        length:bytes.size()
+	                                           key:nullptr
+	                                        device:nil
+	                                    serializer:&fx.ser
+	                                        status:&status];
+	(void)nextMessage(fx.ring, RGFX_CMD_LIBRARY_CREATE);
+	NSError *err = nil;
+	if (std::strcmp(kind, "compute") == 0) {
+		(void)[RgfxComputePipelineState computePipelineStateWithFunction:[lib newFunctionWithName:@"knl"]
+		                                                          device:nil
+		                                                      serializer:&fx.ser
+		                                                           error:&err];
+	} else if (std::strcmp(kind, "vertex") == 0 || std::strcmp(kind, "fragment") == 0) {
+		const bool vertex = std::strcmp(kind, "vertex") == 0;
+		MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
+		rd.vertexFunction = [lib newFunctionWithName:vertex ? @"vtx" : @"plain_vtx"];
+		rd.fragmentFunction = [lib newFunctionWithName:vertex ? @"plain_frg" : @"frg"];
+		rd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+		(void)[RgfxRenderPipelineState renderPipelineStateWithDescriptor:rd
+		                                                          device:nil
+		                                                      serializer:&fx.ser
+		                                                           error:&err];
+	} else if (std::strcmp(kind, "mesh") == 0) {
+		MTLMeshRenderPipelineDescriptor *m = meshDescriptor(meshLibrary(fx));
+		[(RgfxFunction *)m.meshFunction
+		    rgfxSetUnspecialisedConstants:[lib newFunctionWithName:@"knl"].functionConstantsDictionary];
+		(void)meshState(fx, m, &err);
+	} else if (std::strcmp(kind, "archive") == 0) {
+		RgfxBinaryArchive *archive = [RgfxBinaryArchive archiveWithDescriptor:[MTLBinaryArchiveDescriptor new]
+		                                                                device:nil
+		                                                          architecture:@"arch_a"
+		                                                                 error:&err];
+		MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+		cd.computeFunction = [lib newFunctionWithName:@"knl"];
+		(void)[archive addComputePipelineFunctionsWithDescriptor:cd error:&err];
+	}
+}
+
 // A library's functions are specialised as Metal specialises them: a value set by name or by
 // range reaches its constant's index, an indexed value wins over a named one, values for
 // constants the function does not declare are ignored, a required constant left unset reads 0
 // and an optional one is not defined, and a value of another type than its constant's fails the
-// function with Metal's error. A function made with no values answers its constants and builds
-// no pipeline. (Metal's answers measured on macOS 27.0.1, M3 Max.)
+// function with Metal's error. A function made with no values answers its constants, and a
+// pipeline of it ends the process. (Metal's answers measured on macOS 27.0.1, M3 Max, and the
+// ends on the x86 Macs too.)
 void test_function_constants_resolve_as_metal()
 {
 	Fixture fx;
@@ -10716,25 +11024,38 @@ void test_function_constants_resolve_as_metal()
 	CHECK(table[@"tint"].index == 11 && table[@"tint"].type == MTLDataTypeFloat4 && table[@"tint"].required);
 	id<MTLFunction> plain = [lib newFunctionWithName:@"plain"];
 	CHECK(![(RgfxFunction *)plain rgfxUnspecialised] && plain.functionConstantsDictionary.count == 0);
+	// A pipeline of such a function, a binary archive's add of one among them, ends the process
+	// with Metal's words, as on the AMD 5300M, the Intel 630 and the M3 Max (oracle_aborts
+	// kernel.*, render.*, mesh.mesh and archive.kernel, dgpu-oracle.md Q52).
+	const std::string kUnspecialised =
+	    " cannot be used to build a pipeline state. Use newFunctionWithName:constantValues:... to "
+	    "get the specialized function\n'";
+	checkDies("pipeline-unspecialised-compute",
+	          ("validateWithDevice:1530: failed assertion `Compute Pipeline Descriptor "
+	           "Validation\nfunction knl" + kUnspecialised)
+	              .c_str());
+	checkDies("pipeline-unspecialised-archive",
+	          ("validateWithDevice:1530: failed assertion `Compute Pipeline Descriptor "
+	           "Validation\nfunction knl" + kUnspecialised)
+	              .c_str());
+	checkDies("pipeline-unspecialised-vertex",
+	          ("validateWithDevice:5044: failed assertion `Render Pipeline Descriptor "
+	           "Validation\nvertexFunction vtx" + kUnspecialised)
+	              .c_str());
+	checkDies("pipeline-unspecialised-fragment",
+	          ("validateWithDevice:5044: failed assertion `Render Pipeline Descriptor "
+	           "Validation\nfragmentFunction frg" + kUnspecialised)
+	              .c_str());
+	checkDies("pipeline-unspecialised-mesh",
+	          ("validateWithDevice:1884: failed assertion `Mesh Render Pipeline Descriptor "
+	           "Validation\nmeshFunction m_payload" + kUnspecialised)
+	              .c_str());
 	MTLRenderPipelineDescriptor *rd = [[MTLRenderPipelineDescriptor alloc] init];
 	rd.vertexFunction = knl;
-	rd.fragmentFunction = unspecialised;
 	rd.colorAttachments[0].pixelFormat = MTLPixelFormatR16Float;
-	err = nil;
-	CHECK([RgfxRenderPipelineState renderPipelineStateWithDescriptor:rd
-	                                                          device:nil
-	                                                      serializer:&fx.ser
-	                                                           error:&err] == nil);
-	CHECK([err.localizedDescription hasPrefix:@"fragmentFunction frg cannot be used to build a pipeline state."]);
-	err = nil;
-	CHECK([RgfxComputePipelineState computePipelineStateWithFunction:[lib newFunctionWithName:@"knl"]
-	                                                          device:nil
-	                                                      serializer:&fx.ser
-	                                                           error:&err] == nil);
-	CHECK([err.localizedDescription hasPrefix:@"function knl cannot be used to build a pipeline state."]);
 	RgfxMsgHeader h = {};
 	std::vector<uint8_t> posted;
-	CHECK(!fx.ring.next(&h, &posted)); // neither refusal posted a create
+	CHECK(!fx.ring.next(&h, &posted));
 
 	// A specialised pipeline carries its functions' records in its create's tail.
 	rd.fragmentFunction = frg;
@@ -10779,6 +11100,106 @@ void test_function_constants_resolve_as_metal()
 	CHECK([lib26 newFunctionWithName:@"knl" constantValues:byName error:&err] == nil);
 	CHECK(err.code == MTLLibraryErrorCompileFailure);
 	CHECK([lib26 newFunctionWithName:@"plain"].functionConstantsDictionary.count == 0);
+}
+
+// A pipeline that links a function made by name that declares constants is refused with Metal's
+// compiler error, the x86 Macs' CompilerError 2 (oracle_aborts linked.*, dgpu-oracle.md Q52), by
+// every creator and from any of a stage's lists, and nothing is posted; one linking it made with
+// values that set none is posted, its record with no constants, which the host makes with them
+// undefined.
+void test_unspecialised_linked_functions_refuse_the_pipeline()
+{
+	Fixture fx;
+	const std::vector<uint8_t> bytes = metallibOf({
+	    { "vtx", 0, {} },
+	    { "frg", 1, {} },
+	    { "knl", 2, {} },
+	    { "vis", 2, { { "addend", 29, 0, false } } },
+	});
+	uint32_t status = 0;
+	RgfxLibrary *lib = [RgfxLibrary libraryWithData:bytes.data()
+	                                        length:bytes.size()
+	                                           key:nullptr
+	                                        device:nil
+	                                    serializer:&fx.ser
+	                                        status:&status];
+	CHECK(lib != nil);
+	(void)nextMessage(fx.ring, RGFX_CMD_LIBRARY_CREATE);
+	id<MTLFunction> byName = [lib newFunctionWithName:@"vis"];
+	CHECK([(RgfxFunction *)byName rgfxUnspecialised]);
+	NSError *err = nil;
+	id<MTLFunction> valued = [lib newFunctionWithName:@"vis"
+	                                   constantValues:[MTLFunctionConstantValues new]
+	                                            error:&err];
+	CHECK(valued != nil && ![(RgfxFunction *)valued rgfxUnspecialised]);
+	auto refused = [](NSError *e) {
+		return [e.domain isEqualToString:@"CompilerError"] && e.code == 2 &&
+		       [e.localizedDescription
+		           isEqualToString:@"error: cannot lower module with unresolved function constants\n"];
+	};
+
+	// Compute, from each list.
+	MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+	cd.computeFunction = [lib newFunctionWithName:@"knl"];
+	for (int list = 0; list < 4; list++) {
+		MTLLinkedFunctions *linked = [MTLLinkedFunctions linkedFunctions];
+		if (list == 0)
+			linked.functions = @[ byName ];
+		else if (list == 1)
+			linked.binaryFunctions = @[ byName ];
+		else if (list == 2)
+			linked.groups = @{ @"g" : @[ valued, byName ] };
+		else
+			linked.privateFunctions = @[ byName ];
+		cd.linkedFunctions = linked;
+		err = nil;
+		CHECK([RgfxComputePipelineState computePipelineStateWithDescriptor:cd
+		                                                            device:nil
+		                                                        serializer:&fx.ser
+		                                                             error:&err] == nil);
+		CHECK(refused(err));
+	}
+
+	// Render, from the fragment stage's, and mesh, from the mesh stage's.
+	MTLLinkedFunctions *linked = [MTLLinkedFunctions linkedFunctions];
+	linked.privateFunctions = @[ byName ];
+	MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
+	rd.vertexFunction = [lib newFunctionWithName:@"vtx"];
+	rd.fragmentFunction = [lib newFunctionWithName:@"frg"];
+	rd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+	rd.fragmentLinkedFunctions = linked;
+	err = nil;
+	CHECK([RgfxRenderPipelineState renderPipelineStateWithDescriptor:rd
+	                                                          device:nil
+	                                                      serializer:&fx.ser
+	                                                           error:&err] == nil);
+	CHECK(refused(err));
+	MTLMeshRenderPipelineDescriptor *m = meshDescriptor(meshLibrary(fx));
+	m.meshLinkedFunctions = linked;
+	err = nil;
+	CHECK(meshState(fx, m, &err) == nil);
+	CHECK(refused(err));
+	RgfxMsgHeader h = {};
+	std::vector<uint8_t> posted;
+	CHECK(!fx.ring.next(&h, &posted)); // no refusal posted a create
+
+	// Made with values that set none: posted, with no constants.
+	MTLLinkedFunctions *made = [MTLLinkedFunctions linkedFunctions];
+	made.functions = @[ valued ];
+	cd.linkedFunctions = made;
+	err = nil;
+	CHECK([RgfxComputePipelineState computePipelineStateWithDescriptor:cd
+	                                                            device:nil
+	                                                        serializer:&fx.ser
+	                                                             error:&err] != nil);
+	auto create = nextMessage(fx.ring, RGFX_CMD_COMPUTE_PIPELINE_CREATE);
+	RgfxComputePipelineCreate head;
+	std::memcpy(&head, create.data(), sizeof(head));
+	CHECK(head.linked_count == 1);
+	RgfxLinkedFunction r;
+	std::memcpy(&r, create.data() + head.linked_offset, sizeof(r));
+	CHECK(r.name_len == 3 && std::memcmp(create.data() + r.name_offset, "vis", 3) == 0);
+	CHECK(r.constant_count == 0 && r.options == 0 && r.specialized_name_len == 0);
 }
 
 static TestHandle *handle(uint64_t objId)
@@ -13400,8 +13821,11 @@ void test_wait_until_scheduled_pumps()
 	}
 }
 
-// Once the kext ends the wait (the process's context is gone) or the thread is
-// destroyed, the readers go undriven, and waitUntilCompleted takes the ring itself.
+// Once the kext ends the wait (the device stopped, or the process's context is gone), no record
+// comes and the rings may be gone from the process: the readers go undriven and stopped, so a
+// buffer committed then fails at its commit with nothing put on its ring, and its wait returns
+// without taking the ring, where a record put there is never read. Once the thread is destroyed
+// instead, the readers go undriven, unstopped, and waitUntilCompleted takes the ring itself.
 void test_completion_thread_stops()
 {
 	@autoreleasepool {
@@ -13414,6 +13838,7 @@ void test_completion_thread_stops()
 	kext->close();
 	CHECK(eventually([&] { return !thread.running(); }));
 	CHECK(![f.queue sharedReplyReader]->driven());
+	CHECK([f.queue sharedReplyReader]->stopped());
 
 	__block int fired = 0;
 	id<MTLCommandBuffer> cb = [f.queue commandBuffer];
@@ -13422,11 +13847,20 @@ void test_completion_thread_stops()
 		fired++;
 	}];
 	[cb commit];
-	RgfxCbComplete done = cbComplete(f.nextSeqno(), ((RgfxResource *)cb).rgfxObjId);
+	RgfxMsgHeader h = {};
+	std::vector<uint8_t> bytes;
+	CHECK(!f.submit.next(&h, &bytes)); // nothing on the ring
+	RgfxCbComplete done = cbComplete(1, ((RgfxResource *)cb).rgfxObjId);
 	CHECK(f.completion.postFromHost(&done, sizeof(done)));
-	[cb waitUntilCompleted]; // pumps: nothing else takes the ring
+	[cb waitUntilCompleted];
 	CHECK(fired == 1);
-	CHECK(cb.status == MTLCommandBufferStatusCompleted);
+	CHECK(cb.status == MTLCommandBufferStatusError);
+	CHECK(cb.error.code == MTLCommandBufferErrorInternal);
+	CHECK(f.completion.consumerCount() == 0); // the ring was not read
+	// A queue's reader added after the stop is stopped at once.
+	QueueFixture late;
+	thread.add([late.queue sharedReplyReader]);
+	CHECK([late.queue sharedReplyReader]->stopped());
 
 	// A thread destroyed while it sleeps lets its readers go at once.
 	QueueFixture g;
@@ -13439,7 +13873,14 @@ void test_completion_thread_stops()
 		CHECK(eventually([&] { return kext2->waitCount() >= 1; }));
 	}
 	CHECK(![g.queue sharedReplyReader]->driven());
+	CHECK(![g.queue sharedReplyReader]->stopped());
 	kext2->wake(); // the detached thread wakes, sees it is stopping, and ends
+	id<MTLCommandBuffer> after = [g.queue commandBuffer];
+	[after commit];
+	RgfxCbComplete afterDone = cbComplete(g.nextSeqno(), ((RgfxResource *)after).rgfxObjId);
+	CHECK(g.completion.postFromHost(&afterDone, sizeof(afterDone)));
+	[after waitUntilCompleted]; // pumps: nothing else takes the ring
+	CHECK(after.status == MTLCommandBufferStatusCompleted);
 	}
 }
 
@@ -14234,14 +14675,8 @@ void test_buffer_texture_slices()
 	// Nothing lies between the slices' rows.
 	CHECK(bytes[offset + 3 * pitch] == 0 && bytes[offset + slicePitch - 1] == 0);
 
-	// A view of slices 1 and 2, or of all three, is nil and sends nothing.
-	CHECK([tex newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm
-	                             textureType:MTLTextureType2DArray
-	                                  levels:NSMakeRange(0, 1)
-	                                  slices:NSMakeRange(1, 2)] == nil);
-	CHECK([tex newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm] == nil);
-	CHECK(ringEmpty(fx.ring));
-	// A view of slice 2 alone: its slice 0 is the array's slice 2.
+	// A view of more than one slice, by a range or by its pixel format alone, ends the process
+	// (test_linear_array_slice_views_end_the_process). A view of slice 2 alone: its slice 0 is the array's slice 2.
 	id<MTLTexture> view = [tex newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm
 	                                             textureType:MTLTextureType2D
 	                                                  levels:NSMakeRange(0, 1)
@@ -22411,6 +22846,33 @@ void test_iosurface_cached()
 		CHECK(is(throughSet(), block, 18, 0));
 		[set commit];
 		CHECK(throughSet().empty());
+		// A texture a shader may write, committed to the set: named written where a dispatch of
+		// the buffer may write a texture through an argument buffer (a function whose arguments
+		// are unknown), as a function reaches the set's textures with no use named; read only
+		// where none may (a buffer that dispatches nothing).
+		RgfxIOSurfaceTexture *w =
+		    overSurface(surface, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+		CHECK(w != nil);
+		rgfxIOSurfaceKeepFlush();
+		drainRing(control);
+		auto dispatchesThroughSet = [&] {
+			id<MTLCommandBuffer> scb = [queue commandBuffer];
+			[scb useResidencySet:set];
+			id<MTLComputeCommandEncoder> sce = [scb computeCommandEncoder];
+			[sce setComputePipelineState:ps];
+			[sce dispatchThreadgroups:one threadsPerThreadgroup:one];
+			[sce endEncoding];
+			return uses(scb);
+		};
+		[set addAllocation:w];
+		[set commit];
+		CHECK(is(throughSet(), block, 18, 0));
+		CHECK(is(dispatchesThroughSet(), block, 18, RGFX_SURFACE_USE_WRITES));
+		// One a shader may not write is read only, the dispatch's all the same.
+		[set removeAllocation:w];
+		[set addAllocation:view];
+		[set commit];
+		CHECK(is(dispatchesThroughSet(), block, 18, 0));
 #endif
 	}
 	rgfxIOSurfaceKeepFlush(); // the views kept past their textures go too
@@ -22705,6 +23167,7 @@ void rgfxArchiveTests();
 void rgfxResourceTests();
 void rgfxQueueTests(const char *self);
 void rgfxQueueLockTests(const char *self);
+void rgfxQueueWaitTests(const char *self);
 int rgfxQueueLockCase(const char *name);
 int rgfxQueueDiesCase(const char *name);
 void rgfxResidencyTests(const char *self);
@@ -22786,6 +23249,12 @@ int main(int argc, char **argv)
 		std::printf("shell_tests --app-locks: OK (%d checks)\n", g_checks.load());
 		return 0;
 	}
+	// The waits' tests alone (tests/queue_tests.mm), which `make test` runs among the rest.
+	if (argc == 2 && std::strcmp(argv[1], "--waits") == 0) {
+		rgfxQueueWaitTests(argv[0]);
+		std::printf("shell_tests --waits: OK (%d checks)\n", g_checks.load());
+		return 0;
+	}
 	if (argc == 3 && std::strcmp(argv[1], "--residency-dies") == 0)
 		return rgfxResidencyDiesCase(argv[2]);
 	if (argc == 3 && std::strcmp(argv[1], "--protocol-fair-share") == 0)
@@ -22805,6 +23274,7 @@ int main(int argc, char **argv)
 		test_device_buffers_take_pages_of_slabs();
 		test_managed_buffers_place_their_cpu_copies_in_heaps();
 		test_device_heaps_answer_as_metal();
+		test_protection_asks_are_noted_and_change_nothing();
 		test_textures_past_max_buffer_length_are_nil();
 		test_shared_heaps_and_cpu_depth_textures_end_the_process();
 		test_shared_heaps_on_an_apple_gpu();
@@ -22829,6 +23299,7 @@ int main(int argc, char **argv)
 		test_invalid_texture_descriptors_end_the_process();
 		test_texture_descriptor_validation_as_the_x86_macs();
 		test_texture_descriptor_validation_as_an_apple_gpu();
+		test_device_makes_no_rgba16float_xr_texture();
 		test_gpu_core_count_is_an_apple_gpus();
 		test_invalid_surface_textures_end_the_process();
 		test_surface_textures_as_an_apple_gpu();
@@ -22837,6 +23308,7 @@ int main(int argc, char **argv)
 		test_memoryless_icb_ends_the_process();
 		test_texture_views();
 		test_metal_ended_views_end_the_process();
+		test_linear_array_slice_views_end_the_process();
 		test_views_as_an_apple_gpu();
 		test_function_encoder_of_no_buffer_ends_the_process();
 		test_texture_framebuffer_only();
@@ -22863,6 +23335,7 @@ int main(int argc, char **argv)
 		test_dynamic_library_routing();
 		test_compute_pipeline_libraries();
 		test_function_constants_resolve_as_metal();
+		test_unspecialised_linked_functions_refuse_the_pipeline();
 		test_async_creators_return_before_their_handlers();
 		test_async_creates_keep_what_they_use();
 		test_linked_function_specialised_on_the_wire();

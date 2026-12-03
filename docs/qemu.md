@@ -194,6 +194,7 @@ virtio device (`d151bcd9`, upstream's `b501f21312`).
 | the x86 CPU's `x-avx512-xstate` property (off by default) lists the AVX-512 state components (opmask, ZMM_Hi256, Hi16_ZMM) in CPUID leaf 0xD whatever leaf 7 says, so a guest may turn them on in XCR0 while its feature bits say no AVX-512; the accelerator's filter drops them where the host lacks them ("x86-64 macOS guests: the CPU model", below) | `c3e40185` |
 | `nvme` and `nvme-ns` take `rerror` and `werror` (AUTO, so a `-drive`'s apply; they forced report on their drive before), and a failed Read, Write, Write Zeroes, Flush or Dataset Management on an I/O queue of a namespace that is not zoned follows the drive's action: under `-drive`'s default `werror=enospc` a write that finds the host's disk full is held with no completion, QEMU pauses the VM (`io-error`, the drive's `io-status` `nospace`), and the resume runs it again, as AHCI and virtio-blk do; upstream's completed it to the guest with Write Fault. Other commands and errors complete with their error as before (qtests `enospc-pauses`, `enospc-reset`, `eio-reports`) | `51d47e28` |
 | `pflash_cfi01` (an x86-64 guest's OVMF variables): a program or erase whose write to the drive fails under the drive's stop action (`-drive`'s default `werror=enospc`; `if=pflash` takes no `werror`) marks its bytes and pauses the VM (`io-error`, the drive's `io-status` `nospace`), and the resume writes them again from the flash's memory; upstream's logged "Could not update PFLASH" and went on, so the file lost the change, which was gone at the next start. Other errors log the line as before (qtest `pflash-cfi01-test`) | `1e223049`, `0beafad0` |
+| WHPX with kernel-irqchip=off keeps the TPR an emulated instruction writes (a read-modify-write of the xAPIC's TPR, an x2APIC WRMSR): `whpx_set_registers` takes the APIC's TPR as CR8's only where it writes CR8, so `whpx_vcpu_pre_run` writes the new TPR to CR8, where the next exit put CR8's old TPR back into the APIC and undid the guest's write (measured with a guest of our own on the Windows mini: 0x00 read back for 0x50 written, 3 of 3) | `79d47edf` |
 
 The branch's other commits are the apple-gfx work `96e1b470` removes, and
 `cfaadbfa09`, an HVF workaround that `478c28ff70` reverts, upstream having
@@ -212,11 +213,13 @@ is its transport:
 - **BAR 0**, 4 KiB: the library's 32-bit registers below 0x800, the MSI-X
   table at 0x800 and its PBA at 0xc00, one vector. The vCPU calls the
   library itself, with no BQL: an access waits at most for the command the
-  control thread is taking. A write of 0, the control ring's id, to
-  DOORBELL (0x20) is taken by an ioeventfd (an eventfd on Linux, a pipe on
-  a Mac), whose file the library's control thread polls. So is a write of
-  a command queue's ring the library routes (`route_doorbell`, on Linux,
-  where the guest took `DOORBELL_ASKS`): an ioeventfd matching the ring's id
+  control thread is taking, and a STATUS write of 0 also for the GPU work
+  committed before it (docs/api.md section 1, "Waiting"), neither of which
+  waits for anything of QEMU's. A write of 0, the control ring's id, to
+  DOORBELL (0x20) is taken by an ioeventfd (an eventfd on Linux, a pipe on a
+  Mac), whose file the library's control thread polls. So is a write of a
+  command queue's ring the library routes (`route_doorbell`, on Linux, where
+  the guest took `DOORBELL_ASKS`): an ioeventfd matching the ring's id
   exactly signals the queue's eventfd, which its thread polls, so the vCPU
   goes back to the guest with no exit to QEMU. The device adds and drops
   these under the BQL as the library's queues are made and end, at most 128
@@ -565,10 +568,14 @@ is its transport:
   handler tears the device down, BAR 2 out of the guest's address space
   first, so that the library's release of its last device lets go of the
   GPU device before the process exits (docs/api.md, "The process's exit").
-  A shutdown whose action pauses the VM (`-action shutdown=pause`,
-  `-no-shutdown`), and a quit of a VM stopped before it, keep the device to
-  the exit, as before. So does a quit while a read of a display (a
-  console's, above) still waits for its draw on the GPU: the teardown waits
+  A quit of a VM that was not running (paused by QMP's `stop` or by a full
+  disk, never started past `-S`, or paused by a shutdown whose action pauses,
+  `-action shutdown=pause` or `-no-shutdown`) stops no running VM, so no
+  VM-state handler hears it: the end of QEMU's cleanup tears such a device
+  down (the cleanup notifier, `reims_graphics_pci_cleanup`), and QEMU then
+  ends with `exit()`, as after a running VM's quit. A quit while a read of a
+  display (a console's, above) still waits for its draw on the GPU keeps the
+  device to the exit, and QEMU ends with `_exit`: the teardown waits
   for every display's read at most 5 s, under the BQL, as the reads use the
   device. A
   screendump still waiting for the read is answered first, with what the
@@ -802,69 +809,64 @@ Measured on an RTX 5080 Laptop GPU host (Linux 7.2.8, `vm.max_map_count`
 So the library maps a view of scattered pages as dma-bufs of those pages,
 made with `/dev/udmabuf`: one mapping per 4 MiB at udmabuf's stock
 `list_limit` of 1,024 (`crates/reims-vgpu-vulkan/src/os/linux/vm.rs`, "Views
-through dma-bufs"). How the GPU then takes those pages depends on its driver:
-- **RADV** imports such a view through the dma-bufs, so the views stay small.
-- **NVIDIA's driver** (615) pins a pointer's pages, and refused both a pointer
-  into a udmabuf mapping and the dma-buf itself. A probe finds this as the
-  device is made: its import fails, and the copy the runtime makes in its
-  place counts as the refusal. From then on:
-  - The device is handed the guest's RAM whole (metal2vulkan's `HostRam`,
-    `crates/reims-vgpu-vulkan/src/os/host_ram.rs`). An object whose
-    pages are one run of the RAM inside one 64 MiB chunk of it is bound in
-    the device's import of that chunk, made the first time an object over it
-    is made: it takes no mapping and asks no gate. A device without
-    `VK_EXT_external_memory_host` is not handed the RAM, said once in the
-    log, and its objects take the ways below.
-  - Where the probe also found the device takes the pages one dma-buf holds
-    in the pointer's place (`import.rs`, `ONE_DMA_BUF`; NVIDIA's driver and
-    ANV) and makes textures over them in place (`ONE_DMA_BUF_VIEWS`; ANV at
-    metal2vulkan fb33065288, not NVIDIA's driver), a view one dma-buf holds (at
-    udmabuf's defaults 1,024 runs and 64 MiB) is mapped through that dma-buf
-    from the first, one mapping, and a no-copy buffer over the whole view is
-    imported through it, given a duplicate of its descriptor; a heap's
-    import, and CUDA's registration of a video surface, map its pages from
-    their files (`vm.rs`, "One dma-buf a view"). The device learns this once,
-    as it is made: in a host's first process after a driver update or a
-    change of the runtime's in-place check, before the runtime keeps the
-    check's verdicts, its views are mapped as below for that whole process,
-    and the route is taken from the next process on.
-  - Other views are mapped from their files while they fit 8,192 mappings
-    short of the budget (`budget.rs`, `HEADROOM`), and through dma-bufs past
-    that. Any other import of a view's pages (a no-copy buffer's or a heap's)
-    maps them from their files while they fit short of those 8,192 mappings
-    too.
-    Past that line the library's import gate refuses the pages, and
-    the runtime makes the object over a copy of them, which takes no mapping
-    (metal2vulkan's `HostMemory::with_import_gate`, announced
-    `copied-host-pages`; with `REIMS_VGPU_STRICT=1` it ends the process),
-    but pages one dma-buf holds (at udmabuf's defaults 1,024 runs and
-    64 MiB), where the probe found the device takes such a dma-buf in the
-    pointer's place: NVIDIA's driver imports it dedicated to the buffer, so
-    the gate lets them through and they take no mapping (`import.rs`,
-    `ONE_DMA_BUF`). The copy lies in host-cached system memory, compared
-    whole on the CPU at each commit and each completion, and it reads the
-    pages with the CPU, which reads pages left in views through dma-bufs
-    too.
+through dma-bufs"). How the GPU then takes those pages is rt's answer at
+each import (`crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs`, "Pages
+no pin takes"); the library never hands rt a pointer into a dma-buf's
+mapping, which no kernel pin takes:
+- **RADV** imports a view's pages as a dma-buf of the files behind them, and
+  imports no pointer to a memfd's pages, so every import takes the dma-buf
+  route and the views stay small. It binds several dma-bufs behind one
+  buffer (rt's `dma_buf_granule`, 64 KiB).
+- **NVIDIA's driver** pins a pointer's pages, and refused a pointer into a
+  udmabuf mapping (615 on an RTX 5080 Laptop, 2026-10-27; 620.70.06 on an
+  RTX 3090, 2026-11-19). rt refuses its dma-buf of a view's pages too: rt
+  imports a dma-buf only into a host-visible, host-coherent type, and the
+  query of a udmabuf's descriptor offers types 0x11, neither of them both
+  (RTX 3090, 620.70.06, 2026-11-20). At rt's first such refusal, once a
+  process (`os/linux/import.rs`, `views_need_files`; counted
+  `rt-imports-from-files-dma-buf-refused`):
+  - The refused view's pages, and those of every later import that lies in
+    a dma-buf's mapping, are mapped from their files and imported by their
+    pointer (`vm.rs`, `unfold`; counted `rt-imports-from-files`).
+  - Views are mapped from their files from then on, a mapping a run, while
+    they fit 8,192 mappings short of the budget (`budget.rs`, `HEADROOM`),
+    and through dma-bufs past that.
+  - It binds no several dma-bufs behind one buffer (rt's `dma_buf_granule`
+    is `None`, read as the device is made), so a view more than one dma-buf
+    holds (udmabuf's defaults: 1,024 runs, 64 MiB) is mapped from its files
+    from the first (`vm.rs`, `past_one_dma_buf`).
+- **ANV** imports a view's pages as a dma-buf of the files behind them from
+  metal2vulkan d122da6ae3 on: rt takes the first type the query offers that is
+  listed, device-local, host-visible and host-coherent, type 1 on the Iris
+  Xe of RPL-P (offered 0x7f, type 0 device-local only; before d122da6ae3 rt tried
+  type 0 alone and refused, as NVIDIA's above). It imports a pointer to a
+  file's pages too, so a view of one run goes by its pointer, held as
+  below. It binds no several dma-bufs behind one buffer either, so a view
+  more than one dma-buf holds is mapped from its files from the first and
+  imported by its pointer (`vm.rs`, `past_one_dma_buf`).
+- **An import whose pages cannot be mapped so**, within 8,192 mappings of
+  the budget, or whose pointer and dma-buf rt both refuse, is made over a
+  copy: a Shared block of rt's own that holds the pages' bytes, synced by
+  the bytes the CPU and the GPU changed at each commit and completion that
+  use it (`buffer.rs`, "A copy at the refusal point"; counted
+  `rt-imports-copied`). It takes no mapping.
 - **Before anything would die or be refused at the whole budget**, the
   library folds back into dma-bufs the views' pages mapped from their files
   that no live import a device may pin holds, and weighs again (`vm.rs`,
-  "Folding back"). A live import holds its pages only while it is being
-  made where the GPU keeps the pages it pinned as it imported them, which
-  another probe finds as the device is made (`import.rs`, `probe_fold`),
-  once for each GPU, driver and kernel, its verdict kept in the library's
-  cache (`device-checks/fold-after-import-UUID`). It maps other pages over
-  an import's view and checks that the GPU still reads the imported ones,
-  then folds the view, writes the pages through their own mapping, and
-  checks that the GPU reads them and that its writes show through both. A
-  driver that reads the new pages fails it before the fold: ANV on i915
-  does, and lost its device when the fold came first (docs/lessons.md).
-  NVIDIA's driver passes, so its made imports' views are folded too. Only
-  where that frees too little is a view or an import refused. A buffer's or
-  heap's import short of the headroom folds the same way before it is
-  copied, where the views grew or an import was freed since the last such
-  fold. A map the kernel itself refuses at `vm.max_map_count`,
-  when the rest of the process holds more than the 16,384 kept for it, folds
-  the same way and is tried once more.
+  "Folding back"). Each import rt may take by its pointer holds its pages
+  so from before it asks where they lie until rt frees it
+  (`device_lend.rs`, `MappingsHeld`; `import.rs`, `Pinned`), and a hold
+  recorded while a fold maps waits for that fold to end, so the import sees
+  what the fold mapped and takes the dma-buf route there. ANV over i915
+  lost its device when a fold came under a pointer it had imported
+  (docs/lessons.md; the likely route, not traced: i915 takes the pages
+  again from their new mapping). Only where the fold frees too
+  little is a view or an import refused. A buffer's or heap's import short
+  of the headroom folds the same way before it is copied, where the views
+  grew or an import was freed since the last such fold. A map the kernel
+  itself refuses at `vm.max_map_count`, when the rest of the process holds
+  more than the 16,384 kept for it, folds the same way and is tried once
+  more.
 - **What is refused for want of mappings** answers as the same call does on
   Metal when memory runs out: a remap of guest pages, or a range
   a view is made of, answers `KERN_NO_SPACE` with nothing mapped, and the
@@ -1690,18 +1692,80 @@ in these runs whatever the device does, and DirectSound adds its 30 ms lead
 and 10 ms steps. So at this reserve a period's write waits about 100 ms to
 play, and the worst start of a run needed up to 58.0 ms of reserve.
 
+From vendor/qemu `364cd364` a dsound voice trims its rate to its guest's
+posts and its device's clock (read from code: `audio/dsound-ring.h`,
+`dsound_trim_*`; `audio/dsoundaudio.c`; `audio/mixeng.c`,
+`st_rate_set_out_mhz`; `audio/audio-mixeng-be.c`, `audio_pcm_hw_trim_out`):
+- A stream still starts 60 ms past the write cursor, which its first posts
+  need at any phase of the guest's grid. At each read with audio flowing the
+  voice takes its margin past the write cursor, and every 2 s it closes a
+  bucket with the margin's least.
+- The mixing engine resamples the guest's audio to the device's rate. The
+  voice moves that rate a little over or under its own: 1 Hz for each
+  millisecond the least of the last five buckets stands past the 15 ms it
+  keeps, so the margin comes down to 15 ms, and the device's drift taken off
+  too. The drift is the slope of the buckets' least margins, with what the
+  trim itself played out added back, over the last 60 s once 30 s are in.
+  The offset stays within 1000 ppm of the voice's rate: 44 Hz at 44.1 kHz,
+  1.7 cents of pitch.
+- The resampler goes on from where it stands when its rate moves, so the
+  audio has no step.
+- A gap keeps 10 ms more, up to 45 ms, and starts the buckets again; the
+  drift stays.
+- The trace event `dsound_trim` records each bucket: its least margin, the
+  drift in mHz, the margin kept and the offset.
+
+A first build of the trim moved DirectSound's own frequency
+(`IDirectSoundBuffer_SetFrequency`, with `DSBCAPS_CTRLFREQUENCY`), and it
+clicked. **Measured** on the mini (2026-12-02, job `m3-max-78976`): 33 to
+42 ms after each change of the frequency, of any size, the audio moved by 4
+to 19 us, a phase step of up to 0.12 rad at 997 Hz with no change in level.
+35 of the 56 changes at rest crossed the click threshold, 10.8 a minute.
+
+**Measured** on the mini (2026-12-02), as above: 200 s at rest, 200 s busy,
+then 840 s at rest with the device forced 10 Hz fast (+227 ppm). A scratch
+build of each vendor/qemu, never landed, set the buffer's DirectSound
+frequency 10 Hz over its own as the stream started, for the forced drift,
+and so had `DSBCAPS_CTRLFREQUENCY` in every phase. The hold is the fill
+ahead of a period's first frame at its write, from 60 s into each phase,
+median / p99:
+
+| vendor/qemu (job) | clicks a minute, rest / busy | hold at rest (ms) | hold busy (ms) | gaps in 834 s at +227 ppm |
+|---|---|---|---|---|
+| `da50fbf9` (`m3-max-78857`) | 0 / 0.93 | 106.7 / 129.3 | 104.6 / 127.3 | 3, 260 s apart |
+| `364cd364` (`m3-max-79145`) | 0 / 0 | 71.7 / 96.4 | 72.7 / 97.0 | 0 |
+
+In the drift phase the base clicked at each gap and 0.58 times a minute in
+all, and the trim not at all: it took the drift as 10.2 Hz, and the tone
+played 3 to 9 ppm off its own pitch where the base played it 227 ppm off.
+The margin's least past the write cursor was 14.7 ms at rest, 11.7 busy and
+11.8 in the drift phase. The base's three busy clicks were 20 ms each, the
+level down to 0.7 to 0.9 with no gap and a margin of at least 47 ms, like
+the unexplained skip of `m3-max-73700` above. A period now waits about
+72 ms to play, where a Linux host takes about 30 to 50 ms (below). Of the
+72 ms, 30 are DirectSound's lead of its write cursor, and the trim keeps
+15 ms past that at the margin's least, once each turn of the guest's grid.
+
+On a Linux host the guest's audio waits less before PipeWire takes it:
+23.8 ms at the median and 52.9 at p99 at rest, from a post's arrival to
+PipeWire's read of its first frame from its ring (job `m3-max-78884`,
+`homelab-gem10-1`, the same guest), with PipeWire's quantum of 256 frames at
+48 kHz (5.3 ms) after it. In a run where one more period sat queued in the
+device (`m3-max-78761`), it was 44.6 ms at the median.
+
 What the guest's players are told of that wait is a constant. The
 device's CoreAudio properties, read in the guest (2026-11-24, job
 `m3-max-73621`), are a device latency of 0 frames, a stream latency of 0, a
 safety offset of 100 frames (2.08 ms at 48 kHz) and an IO buffer of 512
 frames. Apple's HAL plug-in for the device (`AppleVirtIOSound.driver`) sets
-both safety offsets to 100 frames and no latency at all (read from its
-x86-64 code). virtio-snd gives the guest one latency figure,
+both safety offsets to 100 frames and no latency at all.
+virtio-snd gives the guest one latency figure,
 `virtio_snd_pcm_status.latency_bytes` in each completion: the bytes queued
 in the device and not yet taken by the mixing engine, 0 for at least 99% of
 the periods. `virtio_snd_pcm_info` has no latency field. So a player that
-lines its video up with the device's latency shows each frame about 100 ms
-before its sound on a Windows host. Telling it the true figure needs a
+lines its video up with the device's latency shows each frame about 72 ms
+before its sound on a Windows host, and about 30 to 50 ms before it on a
+Linux host. Telling it the true figure needs a
 guest component of ours that reports it ([known-issues.md](known-issues.md),
 "Sound comes after video on Windows").
 
@@ -1981,9 +2045,8 @@ whose sink is the dummy `auto_null` (homelab-um790's Radeon 780M,
   on the usb-tablet at its Allow button).
 - A host with no source (um870, ms01) runs no capture cycles.
 
-Why, read from the code of AppleVirtIOSound's HAL plug-in (the x86_64
-slice of macOS 27.0.1's `AppleVirtIOSound.driver`, disassembled for this
-and not committed): the plug-in makes one Core Audio device of each
+Why: AppleVirtIOSound's HAL plug-in (`AppleVirtIOSound.driver`, macOS
+27.0.1) makes one Core Audio device of each
 virtio-snd device, with all of its streams, and starts them together. It
 posts an input stream's receive buffers at the stream's start (four) and
 again at each one's completion while its ring buffer has room, and a
@@ -2040,9 +2103,8 @@ available`), vendor/qemu 1422502b with the stream traces of 87729d88,
   the output device alone, its stream with nothing posted at each stop, and
   the daemon lived (m3-max-25414).
 
-Why, read from the code of 11.7.11's AppleVirtIOSound HAL plug-in (74.120.4)
-and of its `AppleVirtIO` kext (both disassembled for this and not
-committed): each receive buffer's completion block holds a pointer to the
+Why, in 11.7.11's AppleVirtIOSound HAL plug-in (74.120.4) and its
+`AppleVirtIO` kext: each receive buffer's completion block holds a pointer to the
 input stream's ring. The plug-in's `stopStream` frees an input ring at once,
 because the ring counts data in flight only for output, and then sends STOP
 and RELEASE. The kext completes every stream message as a success, passing
@@ -2264,20 +2326,41 @@ vCPU `vmx` with `vmx=on` and with `vmx=on,+ssse3`, and none with
 ### x86-64 macOS guests: About This Mac
 
 About This Mac, Settings' About and System Information take an x86-64
-guest's processor name and memory from the SMBIOS tables OpenCore makes
+guest's processor family and memory from the SMBIOS tables OpenCore makes
 (reims-util's images: PlatformInfo `Automatic`, `UpdateSMBIOSMode`
 `Create`), not from CPUID's brand string.
 
-- **The processor's name** is macOS's own, looked up by Apple's type 131,
-  a processor-type code. OpenCore always writes that structure itself
-  (`CreateAppleProcessorType`), dropping any 131 QEMU gives, from
-  PlatformInfo's `ProcessorType`. reims-util leaves it at 0, automatic:
-  OcCpuLib picks it from the brand string's "Core i3/i5/i7/i9" or "Xeon"
-  and the CPU model. QEMU's Skylake-Client-noTSX-IBRS ("Intel Core
-  Processor (Skylake, IBRS, no TSX)", model 0x5E) gets 0x0905, Core i3
-  type 5, which macOS has no name for, so it shows "Unknown". A brand
-  string set with `-cpu ...,model-id=` reaches `machdep.cpu.brand_string`
-  and nothing in these panes. Only names macOS has can show.
+- **The processor's name** is macOS's own, made from two values: SMBIOS type
+  131, Apple's processor-type code, whose high byte is the family (0x09 Core
+  i3, 0x06 Core i5, 0x07 Core i7, 0x10 Core i9, 0x05 Xeon, 0x0F Xeon W), and
+  the core count `machdep.cpu.core_count` reads, which with QEMU's CPU and
+  `-smp N,sockets=1,cores=N,threads=1` is N rounded up to a power of two: 4
+  for 3 vCPUs, 8 for 5 to 8, 16 for 9 (measured below). Type 4's core count,
+  which QEMU writes from `-smp`'s cores, is N itself, and is what System
+  Information's "Total Number of Cores" shows. The name is the count before
+  the family, "Quad-Core Intel Core i7", where Apple's table of names
+  (AppleSystemInfo's `Processors.loctable`) has that pair, and "Unknown"
+  where it has not: i3 at 2 and 4 cores, i5 and i7 at 2, 4, 6 and 8, i9 at
+  6, 8 and 10, Xeon at 1, 2, 4 and 6, Xeon W at 8 to 28 (8, 10, 12, 14, 16,
+  18, 24, 28). Of those a guest reaches only the powers of two: i3 at 2 to 4
+  vCPUs, i5 and i7 at 2 to 8, i9 at 5 to 8, Xeon at 1 to 4 and Xeon W at 5
+  to 16. OpenCore always writes type 131 itself
+  (`CreateAppleProcessorType`), dropping any QEMU gives, from PlatformInfo's
+  `ProcessorType`. reims-util leaves that at 0, automatic: OcCpuLib picks it
+  from the brand string's "Core i3/i5/i7/i9" or "Xeon" and the CPU model,
+  and QEMU's Skylake-Client-noTSX-IBRS ("Intel Core Processor (Skylake,
+  IBRS, no TSX)", model 0x5E) gets 0x0905, Core i3, on every host:
+  "Quad-Core Intel Core i3" with 4 vCPUs, "Unknown" with 8. `reims-ctl`
+  writes `ProcessorType` for the host's CPU into the image at each start
+  where the image holds another (`crates/reims-ctl/src/processor.rs`): the
+  family its brand string states, Intel's i3 to i9 and Core (Ultra) 3 to 9,
+  Xeon, and AMD's Ryzen 3 to 9, Threadripper and EPYC by the same steps, as
+  0x0909, 0x0609, 0x0709, 0x1009, and 0x0501 (up to 4 vCPUs) or 0x0F01 (from
+  5) for a Xeon; 0 for a CPU that states none. The write goes into a copy
+  renamed over the image, the file's length kept. `reims-ctl` also gives the
+  guest's CPU the host's brand string, `-cpu ...,model-id=`, which
+  `machdep.cpu.brand_string` reads and nothing in these panes; the CPU's
+  model and features stay QEMU's.
 - **The memory** shows its size, speed and kind from type 17. OpenCore
   copies its Memory Type, Speed and Configured Memory Speed from QEMU's,
   and QEMU writes 0 and 7 ("RAM") unless told otherwise. `reims-ctl` gives
@@ -2309,7 +2392,13 @@ guest's processor name and memory from the SMBIOS tables OpenCore makes
   nothing for another model, an iMacPro1,1 among them, whose slots it does
   not know, and the names stay QEMU's "DIMM n". `slots` and `form_factor`
   are vendor/qemu's options, asked once per binary as `memory_type` is
-  (`-smbios type=17,slots=4,form_factor=13 -version`).
+  (`-smbios type=17,slots=4,form_factor=13 -version`). Measured on a Ryzen 7
+  8745H host's 780M, 2026-12-02, with a macOS 26.7.2 guest (iMac20,1) and
+  8 GB of RAM, from `system_profiler SPMemoryDataType` and ioreg's `/memory`:
+  before, one slot, "DIMM 0" (m3-max-80826); with the installed `reims-ctl`'s
+  command, DIMM 0 with 8 GB of DDR4 at 2666 MHz and DIMM 1 to 3 "Empty",
+  `/memory`'s `slot-names` "DIMM 0" to "DIMM 3", and ECC still "Disabled"
+  (m3-max-80887).
 
 **Measured** on a Ryzen 7 7840HS host with an x86-64 macOS 26.7.2 guest
 (iMac20,1), from `system_profiler SPHardwareDataType SPMemoryDataType`, the
@@ -2320,6 +2409,49 @@ guest's SMBIOS (ioreg's `AppleSMBIOS`) and screendumps of the panes:
 | before this change | 0x0905 | 0 MHz, 7 | "3.8 GHz Unknown" (SPHardware "Unknown"; Settings shows "3.8 GHz") | "16 GB RAM"; SPMemory "Speed: 0 MHz", "Type: RAM" |
 | `model-id=` the host's brand, `speed=2667` | 0x0905 | 2667 MHz, 7 | "Unknown" | "16 GB 2667 MHz RAM" |
 | the same, `ProcessorType` 0x0709 | 0x0709 | 2667 MHz, 7 | "3.8 GHz 8-Core Intel Core i7" | "16 GB 2667 MHz RAM" |
+
+**Measured** on the same host, 2026-12-02, with the image's
+`ProcessorType` set by hand before each boot (m3-max-79231), from
+`system_profiler SPHardwareDataType`'s Processor Name and the guest's type
+131: 0x0905 at 8 vCPUs "Unknown" and at 4 "Quad-Core Intel Core i3" (the
+before, OpenCore's pick); 0x0709 at 4 "Quad-Core Intel Core i7"; 0x0909 at
+4 "Quad-Core Intel Core i3"; 0x0609 at 8 "8-Core Intel Core i5"; 0x1009 at
+8 "8-Core Intel Core i9"; 0x0F01 at 8 "8-Core Intel Xeon W".
+
+**Measured** 2026-12-02 on x86-64 macOS 26.7.2 guests, `reims-ctl` before
+this change (8a470a3874) and with it, from `system_profiler
+SPHardwareDataType`'s Processor Name and Total Number of Cores, `sysctl
+machdep.cpu.brand_string` and `machdep.cpu.core_count`, and the guest's
+types 131 and 4: m3-max-79299 on a Core i9-13900H host, m3-max-79300,
+79321 and 79342 on a Ryzen 7 7840HS host. "By hand" is a value written into
+the image before a start of the `reims-ctl` before the change, which keeps
+it.
+
+| host | vCPUs | ProcessorType | type 131 | Processor Name | `core_count` |
+|---|---|---|---|---|---|
+| i9-13900H | 8 | 0, before | 0x0905 | "Unknown" | 8 |
+| i9-13900H | 8 | 0x1009, with it | 0x1009 | "8-Core Intel Core i9" | 8 |
+| i9-13900H | 4 | 0x1009, with it | 0x1009 | "Unknown" | 4 |
+| Ryzen 7 7840HS | 8 | 0, before | 0x0905 | "Unknown" | 8 |
+| Ryzen 7 7840HS | 8 | 0x0709, with it | 0x0709 | "8-Core Intel Core i7" | 8 |
+| Ryzen 7 7840HS | 6 | 0x0709, with it | 0x0709 | "8-Core Intel Core i7" | 8 |
+| Ryzen 7 7840HS | 4 | 0x0709, with it | 0x0709 | "Quad-Core Intel Core i7" | 4 |
+| Ryzen 7 7840HS | 3 | 0x0709, by hand | 0x0709 | "Quad-Core Intel Core i7" | 4 |
+| Ryzen 7 7840HS | 7 | 0x0709, by hand | 0x0709 | "8-Core Intel Core i7" | 8 |
+| Ryzen 7 7840HS | 5 | 0, before | 0x0905 | "Unknown" | 8 |
+| Ryzen 7 7840HS | 9 | 0x1009, by hand | 0x1009 | "Unknown" | 16 |
+| Ryzen 7 7840HS | 4 | 0x0501, by hand | 0x0501 | "Quad-Core Intel Xeon" | 4 |
+| Ryzen 7 7840HS | 5 | 0x0F01, by hand | 0x0F01 | "8-Core Intel Xeon W" | 8 |
+
+Total Number of Cores and type 4's core count were the vCPUs in every row.
+With the change, the start said "its OpenCore image now names the processor
+Intel Core i9 (Intel Core i7), this host's family, in About This Mac",
+`machdep.cpu.brand_string` read the host's brand ("13th Gen Intel(R)
+Core(TM) i9-13900H", "AMD Ryzen 7 7840HS w/ Radeon 780M Graphics") where
+before it read QEMU's, and the `-cpu` argument differed from before only in
+its `model-id=`. Settings' About showed "3 GHz 8-Core Intel Core i9" and
+"3.8 GHz 8-Core Intel Core i7", the speed each host's guest showed before.
+No boot logged a `reims-vgpu: fatal` line.
 
 ### x86-64 macOS guests: the SMC
 
@@ -2547,6 +2679,38 @@ window, with our kexts and without them. After the repair, on a Radeon 780M
 host, with SIP on, the three apps opened windows (Safari 5, Preview 4,
 Maps 5) and containermanagerd did not exit in 3 minutes.
 
+### x86-64 macOS guests: drivers of another build
+
+A guest that boots reims-vgpu's kexts of another build, or this build's
+kexts beside an older build's Metal bundle, draws its desktop without Metal.
+The library says so in QEMU's log ([api.md](api.md), "The guest drivers'
+lines"), and reims-ctl shows it with what to do.
+
+**Measured** on 2026-12-02 on `homelab-um870-1` (Radeon 780M) with
+`macos-26.7.2-shared`, every VM started by reims-ctl on a qcow2 overlay of
+the disk (jobs m3-max-79030 and m3-max-79099):
+- The kexts of 2026-11-18 (wire version 2) on a version-3 host, the start
+  unable to make the image again: the `guest drivers left` line came 71 and
+  72 s after the start, about 11 s to the kexts' start and the 60 s the
+  device waits. The screen showed the software desktop.
+- In seven healthy boots, a kext's next register access came at most 65 ms
+  after its read of `VERSION` (the framebuffer's, whose PAT rendezvous runs
+  between the reads; the accelerator's at most 8 us). Under TCG, arm64 macOS
+  26 on Ambrosia with the same card (job m3-max-79100), the two kexts'
+  came 38 and 35 us after theirs, 70 s into the boot.
+- The disk throttled to 4 and then 1 I/O a second (QMP
+  `block_set_io_throttle`), from the kext's first register access for 150 s,
+  did not stop RgfxGate's pass: it installed the bundle both times. A boot
+  that keeps an older bundle comes from an older RgfxGate: this build's Graft
+  and ReimsGraphics beside the RgfxGate of 2026-11-18 wrote `GUEST_BUNDLE`
+  as another version's bundle, version 2, the pass untold. The next start,
+  which made the image again, replaced the bundle, and that boot drew with
+  Metal.
+- A start killed once reims-util's `opencore.new.qcow2.part` appeared left
+  `opencore.qcow2` byte for byte as it was. The next start of that image, one
+  made before 2026-11-08 (`ReimsGraphicsLoader.kext` and its shims, no
+  Graft), made it again, and the first boot drew with Metal.
+
 ## Signing
 
 On a Mac, QEMU's build adds entitlements only to an emulator whose target
@@ -2694,8 +2858,7 @@ syndrome (ISV=0), and the redistributor is KVM's in-kernel vGIC, so neither
 KVM nor QEMU's ISV=0 emulator completes it: the guest takes an external
 abort and panics early in its boot. The patch writes the same values to the
 same two registers with two plain stores; `x8` keeps its value rather than
-growing by 128, and the next instruction overwrites it (**read**, in the
-kernelcaches below).
+growing by 128, and the next instruction overwrites it.
 Those four instructions are in `com.apple.kernel`'s `__TEXT_EXEC` once in
 each VirtualMac2,1 kernelcache of macOS 13.6, 14.0, 14.6.1, 15.0, 15.6.1,
 26.0, 26.6.2, 27.0.1 and 27.2.1 (**measured**, 2026-11-23), so the patch
@@ -2845,8 +3008,8 @@ its blocks there as the pool grows.
 `vmapple` gives a guest no Neural Engine. Virtualization.framework gives
 its macOS guests a virtio one: the guest's AppleNeuralEngine sends compile,
 load and evaluate requests to the host through
-`AppleVirtIONeuralEngineDevice.kext` (`_ANEVirtualClient`, read from
-AppleNeuralEngine's strings in macOS 27.0.1, which ships the kext), and the
+`AppleVirtIONeuralEngineDevice.kext` (`_ANEVirtualClient`; macOS
+27.0.1 ships the kext), and the
 host's Neural Engine runs the models. `vendor/qemu` has no such device. A
 host with no Neural Engine would have to run the guest's models itself.
 
@@ -2886,8 +3049,8 @@ stream alone and one with an input stream alone. They follow the GPU, at the
 slots QEMU picks, and there is no HDA, since Ambrosia plays no boot chime.
 arm64 macOS's `AppleVirtIO` kext has `AppleVirtIOSound`, matching virtio
 device type 0x19 (`IOVirtIOPrimaryMatch` `0x00191af4`), and its
-`AppleVirtIOPCITransport` matches every `0x1af4` PCI device (**read**, from
-the VirtualMac2,1 kernelcaches of 14.0 and 27.2.1).
+`AppleVirtIOPCITransport` matches every `0x1af4` PCI device (on 14.0 and
+27.2.1).
 
 macOS 27's virtio PCI transport never starts a device whose capability list
 runs from high offsets to low, as QEMU links it, so on `vmapple` the

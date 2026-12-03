@@ -20,7 +20,7 @@ use reims_vgpu_graphics::wire::{
 };
 use reims_vgpu_vulkan::core::platform::caps::{
     COUNTER_SAMPLING_POINTS, DeviceCaps, FAMILIES, FEATURE_SETS, Flags, FormatAnswers,
-    IdentityCaps, SDK_FAMILIES, SDK_PIXEL_FORMATS, SPARSE_PAGE_SIZES, SPARSE_SAMPLE_COUNTS,
+    IdentityCaps, Limits, SDK_FAMILIES, SDK_PIXEL_FORMATS, SPARSE_PAGE_SIZES, SPARSE_SAMPLE_COUNTS,
     feature_set_family,
 };
 use reims_vgpu_vulkan::core::raise::RaiseResult;
@@ -51,6 +51,22 @@ pub(crate) fn makes_rate_maps(identity: &IdentityCaps) -> bool {
         .sizes
         .largest_rasterization_rate_map_layer_count
         .is_some_and(|layers| layers >= 1)
+}
+
+/// Whether the device makes a Shared heap the guest's `newHeapWithDescriptor:` asks of it
+/// (`HEAP_CREATE` of storage mode Shared), for a guest of `guest`'s architecture: an arm64
+/// guest's yes, as an Apple silicon Mac's Metal makes one, of either heap type, with textures in
+/// it (the M3 Max, macOS 27.0.1); an x86-64 guest's no, as the x86 Macs' Metal ends the process at
+/// its descriptor, "Heap Descriptor Validation / Shared storage mode disallowed", for either heap
+/// type and with or without its validation layer (measured: the AMD Radeon Pro 5300M and the
+/// Intel UHD Graphics 630, macOS 26.7.1, potluck jobs m3-max-79571 and 79572). The guest's bundle
+/// ends an x86-64 guest's process there itself and sends nothing (`guest/bundle/src/RgfxHeap.mm`),
+/// so a `HEAP_CREATE` of a Shared heap from one is refused unmade
+/// (`GraphicsDecoder::set_refuses_shared_heaps`). The heaps the bundle lays over its own Shared
+/// memory (`HEAP_OVER_POOL`, `HEAP_OVER_HOST_MEMORY`, `HEAP_OVER_PAGES`), which hold its Shared
+/// buffers and the textures over them, are not the guest's heaps, and are made for either guest.
+pub(crate) fn makes_shared_heaps(guest: GuestArch) -> bool {
+    guest == GuestArch::Arm64
 }
 
 /// 1 when the query answered a present `true`; 0 for a present `false` or a host
@@ -332,10 +348,12 @@ fn cap_apple_families(identity: &mut IdentityCaps, wired: &[Piece]) {
 /// | `supportsRenderDynamicLibraries` | no, as the AMD Radeon Pro 5300M answers | a render pipeline's preloaded and linked dynamic libraries: the lane carries a compute pipeline's alone |
 /// | `supportsPlacementSparse` | no | placement sparse buffers and textures |
 /// | `supportsCounterSampling:` | no, at every point | counter sample buffers |
+/// | `supportsTextureWriteRoundingMode:` | no, for modes 1 and 2, as the AMD Radeon Pro 5300M and the Intel UHD 630 answer (macOS 26.7.1, `oracle_caps`), where the M3 Max answers yes for both: no pipeline create carries a rounding mode, so the host's pipelines round as the runtime's default, toward zero, whatever the descriptor asks, and a pipeline asked for mode 2, to nearest even, would round toward zero | a render, mesh and compute pipeline create's rounding mode on the wire, which the runtime takes |
 /// | `maximumConcurrentCompilationTaskCount` | the guest's own logical processor count, its `hw.logicalcpu`, at either state of `shouldMaximizeConcurrentCompilation`, which the guest's device reads in the guest (the bundle's `rgfxConcurrentCompilationTaskCount`): the blob's field still carries the device's compile threads, which run its pipeline compiles, and the guest reads nothing of it | nothing: a choice, the one count both Macs measured answer at YES, and the M3 Max's at NO, where the 2019 MacBook Pro's GPUs answer 2 |
 /// | `recommendedMaxWorkingSetSize` | on a GPU that shares the CPU's memory, three quarters of the guest's RAM rounded down to 16 KiB, or the platform's where that is less or the host maps no RAM; on a GPU of its own memory the platform's ([`lane_working_set`]) | nothing: a choice |
 /// | `maxBufferLength` | the platform's, but at most three quarters of `recommendedMaxWorkingSetSize`, rounded down to 16 KiB, and at most 2 GiB ([`lane_max_buffer_length`], [`BUFFER_LENGTH_CAP`]) | nothing: a choice, under the most the platform's shaders address in a buffer |
 /// | `isFramebufferReadSupported` (SPI) | no for an x86-64 guest; the platform's for an arm64 guest ([`lane_flags`]) | nothing: a choice |
+/// | `maxComputeThreadgroupMemory` (SPI) | for an x86-64 guest the device's `maxThreadgroupMemoryLength`; for an arm64 guest the platform's ([`lane_limits`]) | nothing: what the device takes |
 /// | `supportsTileShaders`, `supportsNonSquareTileShaders`, `supportsImageBlocks` (SPI) | no ([`lane_flags`]) | tile pipelines, their non-square dispatch and imageblocks, Apple4's and Apple5's pieces |
 ///
 /// The rows marked "a choice" are answers real Macs give, picked from those the lane can keep for
@@ -493,6 +511,24 @@ fn lane_max_buffer_length(platform: Option<u64>, working_set: Option<u64>) -> Op
     length.map(|length| length.min(BUFFER_LENGTH_CAP))
 }
 
+/// The device's `NSUInteger` SPI answers where the lane's differ from the platform's, for a guest
+/// of `guest`'s architecture: `maxComputeThreadgroupMemory`, for an x86-64 guest the device's
+/// `maxThreadgroupMemoryLength` where the platform answers more, as the AMD Radeon Pro 5300M and
+/// the Intel UHD 630 answer the two alike, 65536 bytes each (macOS 26.7.1, `oracle_caps`). The
+/// Vulkan platform answers Metal's 65536 on the M3 Max, but its runtime refuses a kernel's
+/// threadgroup memory past `maxThreadgroupMemoryLength` (32,752 or 32,768 bytes), so a guest
+/// framework that sized a kernel by the x86 Macs' rule, by either answer, would have its pipeline
+/// refused. For an arm64 guest the platform's, the M3 Max's 65536 against its 32768, the pair
+/// Apple's frameworks meet on that Mac, whose Metal refuses a kernel past 32768 too.
+fn lane_limits(mut limits: Limits, guest: GuestArch) -> Limits {
+    if guest == GuestArch::X86_64 {
+        limits.max_compute_threadgroup_memory = limits
+            .max_compute_threadgroup_memory
+            .min(limits.max_threadgroup_memory_length);
+    }
+    limits
+}
+
 /// The device's `BOOL` SPI answers where the lane's differ from the platform's, for a guest of
 /// `guest`'s architecture:
 /// - `isFramebufferReadSupported`, for an x86-64 guest no, as an AMD Radeon Pro 5300M answers,
@@ -557,7 +593,7 @@ pub fn device_info(
     let t = caps.max_threads_per_threadgroup;
     info.max_threads_per_threadgroup = [t.width, t.height, t.depth];
 
-    let l = &caps.limits;
+    let l = &lane_limits(caps.limits, guest);
     // In the host `Limits` field order; the bundle reads them in this order.
     info.limits = [
         l.device_linear_texture_alignment_bytes,
@@ -635,7 +671,8 @@ pub fn device_info(
 
     info.sample_counts = caps.sample_counts.each_ref().map(bit);
     info.primitive_types = caps.primitive_types.each_ref().map(bit);
-    info.write_rounding_modes = caps.write_rounding_modes.each_ref().map(bit);
+    // The lane's no for every mode, whatever the platform answers ([`lane`]'s table).
+    info.write_rounding_modes = [0; 2];
     let f = &lane_flags(caps.flags, guest);
     // In the host `Flags` field order; the bundle reads them in this order.
     info.flags = [
@@ -1255,6 +1292,56 @@ mod tests {
         assert_eq!(arm64.flags[FRAMEBUFFER_READ], 0);
 
         assert_eq!(GuestArch::default(), GuestArch::X86_64);
+    }
+
+    /// `supportsTextureWriteRoundingMode:` answers no for modes 1 and 2 whatever the platform
+    /// answers (the fake's yes, as an M3 Max's), for either guest, as the AMD Radeon Pro 5300M and
+    /// the Intel UHD 630 answer: no pipeline create carries a rounding mode to the host
+    #[test]
+    fn no_texture_write_rounding_mode_is_carried() {
+        let p = Arc::new(FakePlatform::new());
+        let caps = p.device().caps();
+        assert!(
+            caps.write_rounding_modes
+                .iter()
+                .all(|m| matches!(m, Ok(true)))
+        );
+        for guest in [GuestArch::X86_64, GuestArch::Arm64] {
+            let info = device_info(&caps, p.device().identity_caps(), 4, guest, None);
+            assert_eq!(info.write_rounding_modes, [0, 0], "{guest:?}");
+        }
+    }
+
+    /// `maxComputeThreadgroupMemory` (SPI) is, for an x86-64 guest, the device's
+    /// `maxThreadgroupMemoryLength`, as the AMD Radeon Pro 5300M and the Intel UHD 630 answer the
+    /// two alike; for an arm64 guest it is the platform's, the M3 Max's 65536 against its 32768
+    #[test]
+    fn compute_threadgroup_memory_follows_the_guest() {
+        // max_compute_threadgroup_memory, ninth of the limits; max_threadgroup_memory_length,
+        // 19th.
+        const COMPUTE: usize = 8;
+        const LENGTH: usize = 18;
+        let p = Arc::new(FakePlatform::new());
+        let mut caps = (*p.device().caps()).clone();
+        // rt's answer on a device of 32,768 bytes of shared memory.
+        caps.limits.max_compute_threadgroup_memory = 65536;
+        caps.limits.max_threadgroup_memory_length = 32752;
+        let identity = p.device().identity_caps();
+        let x86 = device_info(&caps, identity.clone(), 4, GuestArch::X86_64, None);
+        assert_eq!((x86.limits[COMPUTE], x86.limits[LENGTH]), (32752, 32752));
+        let arm64 = device_info(&caps, identity, 4, GuestArch::Arm64, None);
+        assert_eq!(
+            (arm64.limits[COMPUTE], arm64.limits[LENGTH]),
+            (65536, 32752)
+        );
+    }
+
+    /// An arm64 guest's device makes the Shared heaps its guest asks, as the M3 Max does; an
+    /// x86-64 guest's none, as the AMD 5300M and the Intel 630 make none
+    #[test]
+    fn only_an_arm64_guest_s_device_makes_shared_heaps() {
+        assert!(makes_shared_heaps(GuestArch::Arm64));
+        assert!(!makes_shared_heaps(GuestArch::X86_64));
     }
 
     /// A present no reads 0, a present yes reads 1, and a platform gap (an `Err` or `None`)

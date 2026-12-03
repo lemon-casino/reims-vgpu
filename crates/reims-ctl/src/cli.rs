@@ -18,10 +18,19 @@ const AFTER_HELP: &str = if cfg!(windows) {
      `reims-ctl command NAME` prints the QEMU command a VM runs, for scripts of your own."
 };
 
+/// What `reims-ctl --version` says: the package's version and the build's stamp, the commit its
+/// checkout was at, `-dirty` where it had local changes (`build_stamp.rs`).
+pub const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("REIMS_CTL_STAMP"),
+    ")"
+);
+
 #[derive(Parser)]
 #[command(
     name = "reims-ctl",
-    version,
+    version = VERSION,
     about = "Create, boot and manage macOS VMs on QEMU with reims-vgpu",
     long_about = "Create, boot and manage macOS VMs on QEMU with reims-vgpu.\n\n\
         Run with no command for the interactive interface. Every option takes its value as \
@@ -203,6 +212,10 @@ it; systemctl --user status reims-ctl-NAME.scope shows it. Where no systemd user
 answers, or from an SSH login whose manager does not linger (loginctl enable-linger), QEMU runs \
 as part of the terminal's work instead, and the start warns so.
 
+Where a VM's last boot ran reims-vgpu's macOS drivers of another build than this reims-ctl's, or \
+an older build's Metal bundle, so macOS drew its desktop without Metal, the start says so with \
+what to do, and so do reims-ctl show and the VM's pane in reims-ctl.
+
 An x86-64 VM's macOS sees this host's processor: sysctl machdep.cpu.brand_string reads its name \
 as the host gives it, and About This Mac shows the Intel family Apple has a name for: Core i3, \
 i5, i7 or i9 by the host's own (a Core Ultra 7 or a Ryzen 7 shows as Core i7), and Xeon for a \
@@ -225,15 +238,28 @@ buttons on the top row hold that key for the next key or click.";
 /// What `reims-ctl report --help` ends with: what the zip holds.
 fn report_help() -> String {
     format!(
-        "The zip holds system.txt, what this host is and the warnings the VM gets; \
-         vulkaninfo.txt, all vulkaninfo says about this host's Vulkan drivers and GPUs, below a \
-         line that says how it ended: its exit status, that it was stopped after {} s, or that \
-         vulkaninfo isn't installed (on Linux and on a Mac, the vulkan-tools package has it); \
-         vm.toml, the VM's settings; launch.sh, the QEMU command reims-ctl runs; state.txt, \
-         whether the VM runs and, if it does, whether its GPU wrote what it counted so far into \
-         qemu.log for the report; and logs/, the end of each of its logs, where qemu.log says \
-         which commits of reims-vgpu and metal2vulkan the VM's GPU ran on.",
-        logs::VULKANINFO_LIMIT.as_secs()
+        "The zip holds system.txt, what this host is and the warnings the VM gets, starting with \
+         the commits reims-ctl, the VM's GPU library and the install were built from, and a line \
+         saying so where they differ; vulkaninfo.txt, all vulkaninfo says about this host's \
+         Vulkan drivers and GPUs, below a line that says how it ended: its exit status, that it \
+         was stopped after {} s, or that vulkaninfo isn't installed (on Linux and on a Mac, the \
+         vulkan-tools package has it); vm.toml, the VM's settings; launch.sh, the QEMU command \
+         reims-ctl runs; state.txt, whether the VM runs and, if it does, whether its GPU wrote \
+         what it counted so far into qemu.log for the report; and logs/, the end of each of its \
+         logs, where qemu.log says which commits of reims-vgpu and metal2vulkan the VM's GPU ran \
+         on.\n\n\
+         For a running VM the report first watches it for {} s, so keep the slow app going \
+         meanwhile. qemu.log then ends with a `reims-vgpu: pacing` line about those seconds: \
+         how many frames a second the display showed and how far apart, how long the GPU worked \
+         on each frame and how busy it was, and how busy QEMU's threads were, in percent of one \
+         CPU core: the guest's virtual CPUs (vcpu), reims-vgpu's own (ours, by what they do), \
+         and the rest. If a vcpu thread is near 100% while the GPU and ours are low, the guest's \
+         own CPU work is what holds the app back; if the GPU's time per frame fills the time \
+         between frames, the GPU is; if one of ours is near 100%, reims-vgpu is. To see which \
+         app in the guest uses its CPUs, run `top -o cpu -l 2` in the guest's Terminal while \
+         it lags, and send its second sample with the zip.",
+        logs::VULKANINFO_LIMIT.as_secs(),
+        logs::PACING_SPAN.as_secs()
     )
 }
 
@@ -774,6 +800,12 @@ pub fn main(cli: Cli) -> Result<i32> {
         }
         Cmd::Report { name } => {
             let vm = Registry::load()?.open(&name)?;
+            if runtime::pid(&vm).is_some() {
+                println!(
+                    "watching {name} for {} s first: keep the slow app going",
+                    logs::PACING_SPAN.as_secs()
+                );
+            }
             let p = logs::bundle(&vm, host)?;
             println!("wrote {}", p.display());
             if !vm.config.logs.enabled {
@@ -866,7 +898,7 @@ fn list(json: bool) -> Result<()> {
                         Some(f) => ("paused", Some(p), Some(f.explain(&vm)), false),
                         None => ("running", Some(p), None, runtime::started_headless(&vm)),
                     },
-                    None => ("stopped", None, None, false),
+                    None => ("stopped", None, runtime::stopped_why(&vm), false),
                 },
                 Err(_) => ("broken", None, None, false),
             };
@@ -1369,6 +1401,11 @@ fn show(vm: &Vm, host: Host) {
     let full = runtime::running(vm).then(|| disk_full(vm)).flatten();
     for (k, v) in describe(vm, host, full.as_ref()) {
         println!("  {k:<13} {v}");
+    }
+    if vm.config.graphics() == vm::Graphics::ReimsVgpu {
+        for w in runtime::guest_drivers_warning(vm) {
+            println!("  warning: {w}");
+        }
     }
 }
 
@@ -2672,7 +2709,7 @@ mod tests {
 
     /// A VM, `name`, of `graphics` (a settings line, or empty), whose variables name no screen
     /// whatever this process's are, with `env` over that.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn screenless_vm(name: &str, graphics: &str, env: &[(&str, &str)]) -> Vm {
         let mut config: vm::VmConfig = toml::from_str(&config(graphics)).unwrap();
         config.name = name.into();
@@ -2690,8 +2727,9 @@ mod tests {
     /// doctor fails on the desktop only where a VM would open a window and finds no screen: one
     /// on reims-vgpu's own device without REIMS_VGPU_WINDOW=0. VMs started headless, VMware
     /// SVGA's (QEMU's window, left out without a screen), one whose own variables name a screen,
-    /// and no VMs at all need no session of this process's.
-    #[cfg(unix)]
+    /// and no VMs at all need no session of this process's. On Linux, the one unix host whose
+    /// screen a VM's variables can name ([`crate::host::has_screen`]); a Mac's is its session's.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn doctor_wants_a_desktop_only_for_a_vms_window() {
         let check = |session, vms: &[Vm]| desktop_check(session, "found", "no session", vms);

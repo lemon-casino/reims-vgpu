@@ -43,6 +43,18 @@ pub type ViewImports<P> = Arc<
         + Sync,
 >;
 
+/// Why the platform made no shape's image in place over its surface's pages
+/// ([`ApiPlatform::shape_image_in_place`]): a short name, lowercase words joined by hyphens, which
+/// the caches count the refusal under (`rt-shape-in-place-refused-<why>`). The rt platform's are
+/// rt's own causes of a texture over host memory that is not in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InPlaceRefused(pub &'static str);
+
+impl InPlaceRefused {
+    /// The platform makes no image in place: the default.
+    pub const UNBUILT: InPlaceRefused = InPlaceRefused("unbuilt");
+}
+
 /// What the API asks of a platform beyond core's: the process's instance, its GPU device, a
 /// texture's pixels, what it holds of the guest's RAM, a graphics device's region and its video.
 pub trait ApiPlatform: Platform {
@@ -85,7 +97,9 @@ pub trait ApiPlatform: Platform {
     fn metal_device(&self, registry_id: Option<u64>) -> Option<Self::Device>;
 
     /// Copies the whole of `texture` into `dst`: `height` rows of `width * 4` bytes, each
-    /// `bytes_per_row` after the last. The caller has checked that `dst` holds them.
+    /// `bytes_per_row` after the last. The caller has checked that `dst` holds them. The tests'
+    /// read-back of what a draw wrote: the display's reads take their pixels from their target's
+    /// buffer (`graphics::read`), with no call here.
     fn read_pixels(&self, texture: &Self::Texture, dst: &mut [u8], bytes_per_row: usize);
 
     /// A texture of `desc` on `device` of the platform's own, for a helper the guest never
@@ -117,6 +131,36 @@ pub trait ApiPlatform: Platform {
     ) -> Option<Self::Texture> {
         let _ = (device, desc);
         None
+    }
+
+    /// Whether a shape's image may lie in place over its surface's pages on `device`
+    /// ([`ApiPlatform::shape_image_in_place`]): where true, a graphics device on `device` asks for
+    /// one at each new shape of a surface whose pages it can import
+    /// (`graphics::decode::surface_cache`'s `shapes`, "In place"). False where the device makes
+    /// no image in place over the host's memory at all, so that no shape imports its surface's
+    /// pages only to be refused. False by default.
+    fn shapes_in_place(&self, device: &Self::Device) -> bool {
+        let _ = device;
+        false
+    }
+
+    /// A shape's image of `desc` on `device` in place over its surface's pages
+    /// ([`ApiPlatform::shapes_in_place`]): a texture over `over`, a buffer over the host's import
+    /// of the pages, whose texels are the pages' bytes from `offset`, rows `bytes_per_row` apart,
+    /// read and written there by every use with no copy, the bytes the guest's CPU wrote there
+    /// before the make and after its return kept. Refused where the platform would make it any
+    /// other way, with its why ([`InPlaceRefused`]): the caller then makes the shape's image as
+    /// before. Refused as [`InPlaceRefused::UNBUILT`] by default.
+    fn shape_image_in_place(
+        &self,
+        device: &Self::Device,
+        over: &Self::Buffer,
+        desc: &TextureDesc,
+        offset: u64,
+        bytes_per_row: u64,
+    ) -> Result<Self::Texture, InPlaceRefused> {
+        let _ = (device, over, desc, offset, bytes_per_row);
+        Err(InPlaceRefused::UNBUILT)
     }
 
     /// What the platform holds of the guest's RAM while a graphics device made over `map` lives:
@@ -299,8 +343,9 @@ pub(crate) use dma_buf::host_dma_buf;
 
 #[cfg(any(test, feature = "testkit"))]
 mod fake {
-    use reims_vgpu_vulkan::core::testkit::FakePlatform;
+    use reims_vgpu_vulkan::core::platform::Handle as _;
     use reims_vgpu_vulkan::core::testkit::platform::FAKE_REGISTRY_ID;
+    use reims_vgpu_vulkan::core::testkit::{Arg, FakePlatform};
 
     use super::*;
 
@@ -350,12 +395,20 @@ mod fake {
             }
         }
 
+        /// Zeros, logged as rt's read-back is sent (`getBytes:bytesPerRow:fromRegion:
+        /// mipmapLevel:` on the texture), so a test sees each read-back.
         fn read_pixels(
             &self,
-            _texture: &<Self as Platform>::Texture,
+            texture: &<Self as Platform>::Texture,
             dst: &mut [u8],
-            _bytes_per_row: usize,
+            bytes_per_row: usize,
         ) {
+            self.call_log().push(
+                texture.id(),
+                "MTLTexture",
+                "getBytes:bytesPerRow:fromRegion:mipmapLevel:",
+                vec![Arg::U64(u64::try_from(bytes_per_row).unwrap_or(u64::MAX))],
+            );
             dst.fill(0);
         }
     }

@@ -60,6 +60,25 @@ pub fn local_now() -> super::LocalTime {
     }
 }
 
+/// Whether this process's security session reaches the window server, where a window can open:
+/// a signed-in user's session does, and an SSH login's does not. Security's `SessionGetInfo` for
+/// the caller's session, its `sessionHasGraphicAccess` bit (the SDK's AuthSession.h).
+#[cfg(target_os = "macos")]
+pub fn session_has_graphics() -> bool {
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SessionGetInfo(session: u32, session_id: *mut u32, attributes: *mut u32) -> i32;
+    }
+    /// `callerSecuritySession`: the session of the process that asks.
+    const CALLER_SESSION: u32 = u32::MAX;
+    /// `sessionHasGraphicAccess`.
+    const GRAPHIC_ACCESS: u32 = 0x0010;
+    let (mut id, mut attributes) = (0u32, 0u32);
+    // SAFETY: both pointers are to locals, which the call writes.
+    let status = unsafe { SessionGetInfo(CALLER_SESSION, &mut id, &mut attributes) };
+    status == 0 && attributes & GRAPHIC_ACCESS != 0
+}
+
 /// The host's RAM in MiB, where the host says.
 #[cfg(target_os = "macos")]
 pub fn memory_mib() -> Option<u64> {
@@ -115,6 +134,13 @@ fn mem_available_mib(file: &Path) -> Option<u64> {
 pub fn uid() -> u32 {
     // SAFETY: getuid has no preconditions.
     unsafe { libc::getuid() }
+}
+
+/// What tells the file `m` describes, at `_path`, from another put there since: its device and
+/// inode, which a new file has its own of.
+pub fn file_id(_path: &Path, m: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((m.dev(), m.ino()))
 }
 
 /// The group that owns the file `m` describes.

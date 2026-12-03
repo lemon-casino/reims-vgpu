@@ -124,21 +124,36 @@ const _: () = {
 /// (`reims-vgpu.graphics-queue-<id>`) or one of its lane's threads, which walk and commit its
 /// command buffers (`reims-vgpu.graphics-lane-<id>`), a pipeline compile's thread
 /// (`reims-vgpu.graphics-compile-<n>`), a thread that makes IOSurfaces' and pages blocks' views
-/// (`reims-vgpu.graphics-surfaces-<i>`), a thread that makes indirect command buffers
+/// (`reims-vgpu.graphics-surfaces-<i>`, and `reims-vgpu.graphics-views-<i>` for a pages block's
+/// view made after its answer), a thread that makes indirect command buffers
 /// (`reims-vgpu.icb-create-<i>`), a thread that lets go of a closed process's objects and answers
 /// its close (`reims-vgpu.graphics-closes-<i>`), a thread that moves a staged copy of a surface's
 /// device cache into its pages and answers what waited for it
-/// (`reims-vgpu.graphics-into-pages-<i>`), a video session's picture landing thread, which posts
-/// a decode's completion as the decode is done (`reims-vgpu.graphics-video-land`), or the
-/// platform's thread that runs a command buffer's scheduled or completed handler; or the host's
-/// own, inside rvg_graphics_device_mmio_write_taking.
+/// (`reims-vgpu.graphics-into-pages-<i>`), the thread that paces releases' copies of their
+/// surfaces' device caches into their pages, which answers a BLOCK_RELEASE as its turn comes
+/// (`reims-vgpu.graphics-release-pace`), the thread that tries again the EVENT_SIGNALLED to a
+/// shared event's other holders that their rings had no room for
+/// (`reims-vgpu.graphics-shared-events`), a take worker of the guest's Shared pool or of its
+/// Private blocks, which answers a POOL_TAKE or a PRIVATE_TAKE
+/// (`reims-vgpu.graphics-pool-take`, `reims-vgpu.graphics-private-take`), the windows' UI thread,
+/// which tells the guest of the host's pointer and scrolling (POINTER_OVER, POINTER_MOTION and
+/// SCROLL; on macOS the process's main thread, on Linux and Windows `reims-vgpu.ui`), a video
+/// session's picture landing thread, which posts a decode's completion as the decode is done
+/// (`reims-vgpu.graphics-video-land`), or the platform's thread that runs a command buffer's
+/// scheduled or completed handler; or the host's own, inside
+/// rvg_graphics_device_mmio_write_taking or rvg_graphics_device_doorbell_write.
 /// Never inside another call of the host's into the library. The library may hold locks of its
 /// own around it (docs/api.md section 5 names them), but none that a function it may call waits
 /// for, directly or through a thread of the library's, so it may call them at once. It may wait
 /// for a lock the host holds while it calls the device (QEMU's BQL), but not for one the host
-/// holds while it calls rvg_graphics_device_mmio_write_taking. May call: rvg_status_message and
-/// the rvg_graphics_device_* functions, except the release of its own device. Without it the
-/// guest gets no interrupt.
+/// holds while it calls rvg_graphics_device_mmio_write_taking or
+/// rvg_graphics_device_doorbell_write, nor, on any thread, for one the host holds around
+/// rvg_graphics_device_reset or a write of 0 to STATUS: those wait for the platform's completed
+/// handlers while the GPU work before them completes, and at most 30 s for locks of the library's
+/// it may hold around this (docs/api.md section 5). May call: rvg_status_message and the
+/// rvg_graphics_device_* functions, except the release of its own device; a reset called here waits
+/// for none of the GPU work committed before it (rvg_graphics_device_reset). Without it the guest
+/// gets no interrupt.
 pub type RvgGraphicsRaiseFn = Option<unsafe extern "C-unwind" fn(ctx: *mut c_void, vector: u32)>;
 
 /// `route_doorbell(ctx, route, ring_id, bell)`: with `bell` 0 or more, route a command queue's
@@ -215,7 +230,9 @@ pub type RvgGraphicsRouteDoorbellPageFn = Option<
 /// Thread: the device's pool thread (`reims-vgpu.graphics-pool`), never inside a call of the
 /// host's, with no lock of the library's held. It must not wait for a lock the host holds while
 /// it calls the device (QEMU's BQL): QEMU queues the add for its main loop. One piece at a time,
-/// in the order the device places them, each before its pool_remove. May call: nothing of the
+/// in the order the device places them, each before its pool_remove. Not called once
+/// rvg_graphics_device_release has closed the pool, at its start; a call the pool thread began
+/// before that may still be running, and the release waits for it. May call: nothing of the
 /// library's. Needed with a pool.
 pub type RvgGraphicsPoolAddFn = Option<
     unsafe extern "C-unwind" fn(
@@ -237,8 +254,9 @@ pub type RvgGraphicsPoolAddFn = Option<
 /// block back, never inside a call of the host's, with no lock of the library's held. It must not
 /// wait for a lock the host holds while it calls the device (QEMU queues the remove for its main
 /// loop). Once a piece, after its pool_add. Not called once rvg_graphics_device_release has
-/// begun: the host removes every piece it added before it releases the device. May call: nothing
-/// of the library's. Needed with a pool.
+/// closed the pool, at its start; a call the pool thread began before that may still be running,
+/// and the release waits for it. The host removes every piece it added before it releases the
+/// device. May call: nothing of the library's. Needed with a pool.
 pub type RvgGraphicsPoolRemoveFn =
     Option<unsafe extern "C-unwind" fn(ctx: *mut c_void, physical_address: u64, length: u64)>;
 
@@ -342,7 +360,8 @@ pub struct RvgGraphicsDeviceConfig {
     /// down to 16 KiB, or the host GPU's answer where that is less; with no map, and on a GPU of
     /// its own memory, the host GPU's. The map's pages stay the guest's RAM, mapped, until the
     /// process exits (`RvgMemoryRange`): a host that discards guest RAM (a balloon, virtio-mem,
-    /// hot-unplug) passes NULL. Its ranges may not overlap.
+    /// hot-unplug) passes NULL. Its ranges may not overlap: a map whose ranges overlap, or one
+    /// of whose ranges runs past the address space, is refused (RVG_ERR_INVALID_ARGUMENT).
     pub memory_map: *const RvgMemoryMap,
     /// With `memory_map`: the files behind its ranges, NULL for none, one entry per range, each
     /// duplicated during the create. Refused (RVG_ERR_INVALID_ARGUMENT), in this order: files
@@ -717,7 +736,7 @@ fn pool_remove(table: &Arc<Table>, f: RvgGraphicsPoolRemoveFn) -> Option<PoolRem
 /// host's lock (QEMU's BQL) held or not: waits for nothing. Calls back: never.
 ///
 /// # Safety
-/// `device` is a live graphics device handle.
+/// `device` is NULL or a live graphics device handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rvg_graphics_device_pool_added(
     device: *mut RvgGraphicsDevice,
@@ -725,11 +744,7 @@ pub unsafe extern "C" fn rvg_graphics_device_pool_added(
 ) -> RvgStatus {
     ffi::export(|| {
         // SAFETY: the caller's contract.
-        unsafe {
-            pool_call(device, "rvg_graphics_device_pool_added", |d| {
-                d.pool_added(physical_address)
-            })
-        }
+        unsafe { pool_call(device, |d| d.pool_added(physical_address)) }
     })
 }
 
@@ -741,7 +756,7 @@ pub unsafe extern "C" fn rvg_graphics_device_pool_added(
 /// Calls back: never.
 ///
 /// # Safety
-/// `device` is a live graphics device handle.
+/// `device` is NULL or a live graphics device handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rvg_graphics_device_pool_removed(
     device: *mut RvgGraphicsDevice,
@@ -749,11 +764,7 @@ pub unsafe extern "C" fn rvg_graphics_device_pool_removed(
 ) -> RvgStatus {
     ffi::export(|| {
         // SAFETY: the caller's contract.
-        unsafe {
-            pool_call(device, "rvg_graphics_device_pool_removed", |d| {
-                d.pool_removed(physical_address)
-            })
-        }
+        unsafe { pool_call(device, |d| d.pool_removed(physical_address)) }
     })
 }
 
@@ -765,7 +776,7 @@ pub unsafe extern "C" fn rvg_graphics_device_pool_removed(
 /// for nothing. Calls back: never.
 ///
 /// # Safety
-/// `device` is a live graphics device handle.
+/// `device` is NULL or a live graphics device handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rvg_graphics_device_pool_grow(
     device: *mut RvgGraphicsDevice,
@@ -773,11 +784,7 @@ pub unsafe extern "C" fn rvg_graphics_device_pool_grow(
 ) -> RvgStatus {
     ffi::export(|| {
         // SAFETY: the caller's contract.
-        unsafe {
-            pool_call(device, "rvg_graphics_device_pool_grow", |d| {
-                d.pool_grow(length)
-            })
-        }
+        unsafe { pool_call(device, |d| d.pool_grow(length)) }
     })
 }
 
@@ -809,34 +816,39 @@ pub unsafe extern "C" fn rvg_graphics_device_pool_range(
 }
 
 /// The body of the pool's functions inside their `ffi::export`: `call` on the device, its answer
-/// as a status.
+/// as a status; RVG_ERR_INVALID_ARGUMENT for a NULL `device`, as for every function that answers
+/// a status.
 ///
 /// # Safety
-/// `device` is a live graphics device handle.
+/// `device` is NULL or a live graphics device handle.
 unsafe fn pool_call(
     device: *mut RvgGraphicsDevice,
-    name: &'static str,
     call: impl FnOnce(&GraphicsDevice<Plat>) -> Result<(), reims_vgpu::Error>,
 ) -> RvgStatus {
     // SAFETY: the caller's contract.
-    let d = unsafe { live(device, name) };
+    let Some(d) = (unsafe { handle::get(device) }) else {
+        return RVG_ERR_INVALID_ARGUMENT;
+    };
     match call(&d.device) {
         Ok(()) => RVG_OK,
         Err(e) => status(e),
     }
 }
 
-/// Drops the host's reference; the last one closes the window, waiting for nothing, and ends the
-/// device's threads without waiting for them: the callbacks' destroy runs once both have ended,
-/// possibly after this returns, and the region stays mapped until then and until the window's
-/// GPU work has let it go. The release of the process's last graphics device then waits, at most
-/// 5 s, for its threads, its objects and their GPU work to let go of the GPU device, and lets go
-/// of every GPU device the library keeps for the process, so that none is live as the process
-/// exits: on NVIDIA's driver an exit with one live can end in SIGSEGV inside the driver's exit
-/// handler. A device callback still running holds the wait up, one that waits for a lock the host
-/// holds around this call for the whole 5 s; past them the library keeps the GPU device for the
-/// process, and logs a warning saying what held it. A device created after it runs on a new GPU
-/// device. The host unmaps BAR 2 from the guest first. Calls back: never.
+/// Drops the host's reference; the last one closes the device's pool first, waiting for a pool_add
+/// or pool_remove the pool's thread began, then closes the window, waiting for nothing, and ends
+/// the device's threads without waiting for them: the callbacks' destroy runs once both have ended,
+/// possibly after this returns, and the region stays mapped until then and until the window's GPU
+/// work has let it go. The release of the process's last graphics device then waits, at most 5 s,
+/// for its threads, its objects and their GPU work to let go of the GPU device, and lets go of
+/// every GPU device the library keeps for the process, so that none is live as the process exits:
+/// on NVIDIA's driver an exit with one live can end in SIGSEGV inside the driver's exit handler. A
+/// device callback still running holds the wait up, one that waits for a lock the host holds around
+/// this call for the whole 5 s; past them the library keeps the GPU device for the process, and
+/// logs a warning saying what held it. A device created after it runs on a new GPU device. The host
+/// unmaps BAR 2 from the guest first. Calls back: the window table's destroy, on the calling
+/// thread unless a window callback is running then, and the device table's where this call drops
+/// the last of its closures, as it does for a table with no functions; no other callback.
 ///
 /// # Safety
 /// `device` is NULL or a live graphics device handle, not used again.
@@ -846,8 +858,11 @@ pub unsafe extern "C" fn rvg_graphics_device_release(device: *mut RvgGraphicsDev
         if device.is_null() {
             return;
         }
+        // A block's release that a display hold let go of here answers is posted, and raised
+        // for, by the device's control thread: the device's release calls nothing of the host's
+        // back.
         // SAFETY: the caller's contract.
-        unsafe { handle::release(device) };
+        reims_vgpu_graphics::raise_elsewhere(|| unsafe { handle::release(device) });
         // Where that ended the process's last device, the GPU devices go: the Rust API decides
         // and logs (`GraphicsDevice::let_go_of_gpu`).
         let _ = GraphicsDevice::<Plat>::let_go_of_gpu(reims_vgpu::LET_GO_BOUND);
@@ -884,10 +899,15 @@ pub extern "C" fn rvg_quiesce_for_exit(timeout_ms: u64) -> bool {
 /// Writes the library's degradation counts on stderr now, as a device's reset and the process's
 /// exit do: `reims-vgpu: degradation counts: <code> <n>, ...`, every kind counted since the process
 /// began, where any was and where the line changed since the library last wrote it, then the log's
-/// count of its repeated lines. For a host asked for them while its guest runs, so that a log read
-/// then has them: QEMU calls it for its device's `x-write-counts` property, which `reims-ctl
-/// report` sets. It takes no handle: the counts are the process's. It waits for no thread of the
-/// library's. Calls back: never.
+/// count of its repeated lines. Then two lines only the ask writes: the library's build,
+/// `reims-vgpu: build <commit> on metal2vulkan <commit>`, and, where the ask before this one was 2
+/// to 60 s earlier, the pacing line of the span between the two: presents a second, the GPU's time
+/// a frame and the CPU time of the guest's vCPU threads, of the library's by role and of the rest
+/// of the process (docs/conventions.md). For a host asked for them while its guest runs, so that a
+/// log read then has them: QEMU calls it for its device's `x-write-counts` property, which
+/// `reims-ctl report` sets twice, 10 s apart. It takes no handle: the counts are the process's. It
+/// reads each of the process's threads' CPU time, and waits for no thread of the library's. Calls
+/// back: never.
 #[unsafe(no_mangle)]
 pub extern "C" fn rvg_write_counts() {
     ffi::export(|| {
@@ -938,7 +958,8 @@ pub unsafe extern "C" fn rvg_graphics_device_mmio_read(
 /// A 32-bit write of BAR 0 at `offset`, below RVG_GRAPHICS_MSIX_OFFSET: STATUS, and DOORBELL
 /// where the host's ioeventfd did not take the write; other offsets are ignored. A write of 0 to
 /// STATUS resets the device, and waits for the command the device is taking, which waits for
-/// nothing of the host's.
+/// nothing of the host's, and then for the GPU work committed before it, as
+/// rvg_graphics_device_reset does.
 ///
 /// A write to RVG_GRAPHICS_REG_DOORBELL of a command queue's ring (any value but
 /// RVG_GRAPHICS_DOORBELL_CONTROL) wakes the queue's thread, and may answer the queue's next
@@ -955,7 +976,10 @@ pub unsafe extern "C" fn rvg_graphics_device_mmio_read(
 /// already and the control thread sleeps with every earlier message carried out (each lock
 /// tried, nothing allocated); else the control thread takes it. What the guest sees is the same
 /// either way but for when the event comes. On any thread, the vCPU's included. Calls back:
-/// raise_interrupt, as above.
+/// raise_interrupt, as above; and on the calling thread route_doorbell and route_doorbell_page,
+/// dropping the routes of the queues a STATUS write of 0 ends, and route_doorbell_page,
+/// dropping the routes on a doorbell page a DOORBELL_PAGE_BIND write binds to another
+/// context (docs/api.md section 5).
 ///
 /// # Safety
 /// `device` is a live graphics device handle.
@@ -1008,7 +1032,7 @@ pub unsafe extern "C" fn rvg_graphics_device_doorbell_write(
 /// Calls back: never.
 ///
 /// # Safety
-/// `device` is a live graphics device handle.
+/// `device` is NULL or a live graphics device handle.
 #[cfg(not(windows))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rvg_graphics_device_set_doorbell(
@@ -1030,7 +1054,7 @@ pub unsafe extern "C" fn rvg_graphics_device_set_doorbell(
 /// already. Calls back: never.
 ///
 /// # Safety
-/// `device` is a live graphics device handle.
+/// `device` is NULL or a live graphics device handle.
 #[cfg(windows)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rvg_graphics_device_set_doorbell(
@@ -1044,13 +1068,16 @@ pub unsafe extern "C" fn rvg_graphics_device_set_doorbell(
 }
 
 /// The body of `rvg_graphics_device_set_doorbell` on each OS, inside its `ffi::export`:
-/// `doorbell` is its `fd`, or on Windows its `event`.
+/// `doorbell` is its `fd`, or on Windows its `event`; RVG_ERR_INVALID_ARGUMENT for a NULL
+/// `device`, as for every function that answers a status.
 ///
 /// # Safety
-/// `device` is a live graphics device handle.
+/// `device` is NULL or a live graphics device handle.
 unsafe fn set_doorbell(device: *mut RvgGraphicsDevice, doorbell: RawDoorbell) -> RvgStatus {
     // SAFETY: the caller's contract.
-    let d = unsafe { live(device, "rvg_graphics_device_set_doorbell") };
+    let Some(d) = (unsafe { handle::get(device) }) else {
+        return RVG_ERR_INVALID_ARGUMENT;
+    };
     if d.device.set_doorbell(doorbell) {
         RVG_OK
     } else {
@@ -1059,11 +1086,26 @@ unsafe fn set_doorbell(device: *mut RvgGraphicsDevice, doorbell: RawDoorbell) ->
 }
 
 /// The guest's bus reset: as a write of 0 to STATUS, the device is as one just made. It takes no
-/// command until the guest writes 1, its rings are as new, the display keeps its scanout but has
-/// no cursor image or VBLANK, its panel is on, and the device drops every object the guest's
-/// processes made, on its control thread before it takes the guest's next command. Waits for the
-/// command the device is taking, and for a take of a queue's ring or a post onto one under way.
-/// Calls back: never.
+/// command until the guest writes 1, its rings are as new, the display keeps its scanout but has no
+/// cursor image or VBLANK, its panel is on, and the device drops every object the guest's processes
+/// made, on its control thread before it takes the guest's next command. Waits for the command the
+/// device is taking, and for a take of a queue's ring or a post onto one under way. Then it waits,
+/// within 30 s, for each walk of a queue's command buffer begun before it to end, its work
+/// committed, and until every command buffer committed to the host's GPU before it has completed
+/// and run its completed handlers, so none of the guest's work from before the reset writes the
+/// guest's memory after this returns, as a GPU's reset stops its DMA: while that work completes,
+/// each command buffer within 30 s of the one before, and 10 min at most in all. Of the device's
+/// threads it waits only for those walks, which call back only raise_interrupt, and within 30 s
+/// for the locks of the library's it takes. Waiting 2 s on for the GPU, it writes a line on stderr
+/// that it waits, and one once it is done (docs/api.md, "The reset's lines"). A walk still running
+/// after 30 s, a GPU that completes none of that work for 30 s or runs it past 10 min, or such a
+/// lock still held after 30 s, is one no driver recovered, and the process ends there. Called
+/// inside raise_interrupt, it is the one reset that waits for none of that work,
+/// which may then write the guest's memory after it returns: the raise's thread may hold those
+/// locks, and the work it raises for began before the reset and ends only once this returns. QEMU's
+/// raise_interrupt never resets the device. Calls back: route_doorbell and route_doorbell_page, on
+/// the calling thread, dropping the routes of the queues it ends (docs/api.md section 5); no other
+/// callback.
 ///
 /// # Safety
 /// `device` is a live graphics device handle.
@@ -1093,8 +1135,8 @@ pub unsafe extern "C" fn rvg_graphics_device_reset(device: *mut RvgGraphicsDevic
 /// and the mode is only asked. One read runs at a time. On any thread. Calls back: never.
 ///
 /// # Safety
-/// `device` is a live graphics device handle; `dst` is NULL or holds `dst_length` writable bytes;
-/// `width` and `height` are each NULL or writable.
+/// `device` is NULL or a live graphics device handle; `dst` is NULL or holds `dst_length`
+/// writable bytes; `width` and `height` are each NULL or writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rvg_graphics_device_read_display(
     device: *mut RvgGraphicsDevice,
@@ -1105,15 +1147,7 @@ pub unsafe extern "C" fn rvg_graphics_device_read_display(
 ) -> RvgStatus {
     ffi::export(|| {
         // SAFETY: the caller's contract.
-        unsafe {
-            read_display(
-                "rvg_graphics_device_read_display",
-                device,
-                0,
-                (dst, dst_length),
-                (width, height),
-            )
-        }
+        unsafe { read_display(device, 0, (dst, dst_length), (width, height)) }
     })
 }
 
@@ -1144,8 +1178,8 @@ pub unsafe extern "C" fn rvg_graphics_device_cursor_position(
 /// Reads of one display run one at a time. On any thread. Calls back: never.
 ///
 /// # Safety
-/// `device` is a live graphics device handle; `dst` is NULL or holds `dst_length` writable bytes;
-/// `width` and `height` are each NULL or writable.
+/// `device` is NULL or a live graphics device handle; `dst` is NULL or holds `dst_length`
+/// writable bytes; `width` and `height` are each NULL or writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rvg_graphics_device_read_display_at(
     device: *mut RvgGraphicsDevice,
@@ -1157,33 +1191,33 @@ pub unsafe extern "C" fn rvg_graphics_device_read_display_at(
 ) -> RvgStatus {
     ffi::export(|| {
         // SAFETY: the caller's contract.
-        unsafe {
-            read_display(
-                "rvg_graphics_device_read_display_at",
-                device,
-                display,
-                (dst, dst_length),
-                (width, height),
-            )
-        }
+        unsafe { read_display(device, display, (dst, dst_length), (width, height)) }
     })
 }
 
-/// The body of `rvg_graphics_device_read_display` and `rvg_graphics_device_read_display_at`
-/// (`call`), inside their `ffi::export`: display `display` into `dst` and its length, its size
-/// out through `size`'s width and height.
+/// The body of `rvg_graphics_device_read_display` and `rvg_graphics_device_read_display_at`,
+/// inside their `ffi::export`: display `display` into `dst` and its length, its size out through
+/// `size`'s width and height. For a NULL `device`, RVG_ERR_INVALID_ARGUMENT, as for every
+/// function that answers a status, with nothing written to `dst` and a size of 0 by 0, as for a
+/// display past the device's count.
 ///
 /// # Safety
 /// As rvg_graphics_device_read_display_at's.
 unsafe fn read_display(
-    call: &'static str,
     device: *mut RvgGraphicsDevice,
     display: u32,
     (dst, dst_length): (*mut u8, usize),
     (width, height): (*mut u32, *mut u32),
 ) -> RvgStatus {
     // SAFETY: the caller's contract.
-    let d = unsafe { live(device, call) };
+    let Some(d) = (unsafe { handle::get(device) }) else {
+        // SAFETY: the caller's contract.
+        unsafe {
+            handle::write_out(width, 0);
+            handle::write_out(height, 0);
+        }
+        return RVG_ERR_INVALID_ARGUMENT;
+    };
     let mut none: [u8; 0] = [];
     let dst: &mut [u8] = if dst.is_null() {
         &mut none

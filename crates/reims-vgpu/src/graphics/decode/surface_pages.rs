@@ -302,9 +302,10 @@
 //! A block that asks is answered `RGFX_STATUS_CACHE` with no view made where the platform has no
 //! room for its view's mappings ([`HostVm::view_room`]) once the cached views no block holds went
 //! where they cover it ([`PagesRefusal::NoRoom`]): past that room a view is mapped another way,
-//! and on a device that imports a view's pages only mapped from their files (Intel's ANV), every
-//! buffer over such a view is copied rather than imported, which costs each command buffer a
-//! compare of its bytes. **Measured** 2026-11-08 on homelab-ms01-1 (Iris Xe, ANV), an 8 GiB
+//! and on a device that imports a view's pages only mapped from their files (one whose dma-buf of
+//! a view rt refused, `views_need_files`: NVIDIA's driver, and Intel's ANV before metal2vulkan
+//! d122da6ae3), every buffer over such a view is copied rather than imported, which costs each command
+//! buffer a compare of its bytes. **Measured** 2026-11-08 on homelab-ms01-1 (Iris Xe, ANV), an 8 GiB
 //! x86-64 macOS 26.7.2 guest at 3648 x 2038 with Safari playing two 4K HEVC clips at once, then
 //! three: every view's pages were imported, so the views held all they mapped, about 66,000
 //! mappings by the desktop and 273,000 to 282,000 with the clips, at the host's
@@ -566,19 +567,28 @@ impl<P: Platform> DeviceMemory for ViewMemory<P> {
     /// hold, which outlives the view while the caller keeps it. On Linux its pages are mapped from
     /// their files first, for the device that registers it, which pins a pointer's pages
     /// (`reims_vgpu_vulkan::os::map_for_pointer`): a view one dma-buf holds is mapped through it
-    /// on a GPU whose imports need files.
+    /// on a GPU whose imports need files. They are held so while the caller keeps the answer
+    /// (`reims_vgpu_vulkan::os::hold_mappings`), from before they are mapped so: no fold of the
+    /// views maps them through a dma-buf again, between the mapping and the registration, which a
+    /// `VM_PFNMAP` mapping fails, or under a live registration, which is undone by its pointer.
     fn host_view(&self) -> Result<HostView, SurfaceError> {
         let first = NonNull::new(self.base.as_ptr::<u8>())
             .ok_or_else(|| SurfaceError::Unreachable("a view at no address".to_owned()))?;
+        #[cfg(target_os = "linux")]
+        let held = reims_vgpu_vulkan::os::hold_mappings(first, self.length.to_u64());
         // Past the views' budget the pages stay where they are, and the registration is refused
         // as it is there.
         #[cfg(target_os = "linux")]
         let _ = reims_vgpu_vulkan::os::map_for_pointer(first, self.length.to_u64());
+        #[cfg(target_os = "linux")]
+        let hold: Box<dyn Send + Sync> = Box::new((Arc::clone(&self.held), held));
+        #[cfg(not(target_os = "linux"))]
+        let hold: Box<dyn Send + Sync> = Box::new(Arc::clone(&self.held));
         Ok(HostView {
             first,
             size: self.length,
             offset: 0,
-            hold: Box::new(Arc::clone(&self.held)),
+            hold,
         })
     }
 }
@@ -960,6 +970,29 @@ impl<P: Platform> Unmade<P> {
             Some(import) => Ok(Ok((view, Some(import)))),
             None => Ok(Err(PagesRefusal::NoBuffer)),
         }
+    }
+}
+
+impl<P: Platform> Unmade<P> {
+    /// The view, mapped now, and a Shared buffer over the whole of it on `device`, which holds the
+    /// view and the runtime's import of its pages, made whatever [`Self::make`] would take: for
+    /// the images that lie in place over a surface's pages, its device cache's
+    /// (`surface_cache::shapes`, "In place"). The refusal where either is not made.
+    pub(crate) fn make_import(
+        &self,
+        device: &P::Device,
+    ) -> RaiseResult<Result<P::Buffer, PagesRefusal>> {
+        let view = match map_view(
+            &self.memory,
+            Arc::clone(&self.lease),
+            self.teardown.clone(),
+            &self.key,
+            self.length,
+        ) {
+            Ok(view) => view,
+            Err(why) => return Ok(Err(why)),
+        };
+        Ok(import_over(device, &view, self.held)?.ok_or(PagesRefusal::NoBuffer))
     }
 }
 
@@ -4508,6 +4541,31 @@ pub(super) mod tests {
         assert_eq!(Arc::strong_count(&view), 1, "the cache let it go");
     }
 
+    /// A view's host view, which a device that pins a pointer's pages registers (CUDA's
+    /// registration of a guest buffer), holds the view's pages as they are mapped while it lives
+    /// (`reims_vgpu_vulkan::os::hold_mappings`), so no fold of the views maps them through a
+    /// dma-buf under the registration, and lets go of them as it goes
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_view_s_host_view_holds_its_pages_as_mapped_while_it_lives() {
+        let mut r = rig(64);
+        let page = r.page;
+        assert_eq!(r.pages(BLOCK, &[(1, 1)], page), RGFX_STATUS_OK);
+        let view = r.view(BLOCK);
+        let memory = view.memory().expect("a view's memory");
+        let host = memory.host_view().expect("the view's host view");
+        let (first, size) = (host.first, host.size.to_u64());
+        assert!(
+            reims_vgpu_vulkan::os::mappings_held(first, size),
+            "the host view holds its pages"
+        );
+        drop(host);
+        assert!(
+            !reims_vgpu_vulkan::os::mappings_held(first, size),
+            "let go of with the host view"
+        );
+    }
+
     /// A device's hold of a view's memory keeps the view's mapping past the view: the view's
     /// identity ends as the view goes, which tells a device to let go of what it made of the
     /// memory (a CUDA registration of its pages), and the mapping is torn down only once the
@@ -6513,7 +6571,10 @@ pub(super) mod tests {
             views.host_pages(&again).len(),
             usize::try_from(ram / GUEST_PAGE).unwrap()
         );
-        assert_eq!(views.host_runs(&again), [host..host + ram]);
+        assert_eq!(
+            views.host_runs(&again),
+            std::slice::from_ref(&(host..host + ram))
+        );
     }
 
     /// A run of a `SURFACE_PAGES` near 2^63 bytes long from the RAM's first page is walked only
@@ -6540,6 +6601,6 @@ pub(super) mod tests {
             std::mem::forget(r);
             panic!("the walk of a run near 2^63 bytes did not end in 10 s");
         };
-        assert_eq!(walked, [host..host + ram]);
+        assert_eq!(walked, std::slice::from_ref(&(host..host + ram)));
     }
 }

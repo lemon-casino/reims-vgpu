@@ -1353,7 +1353,6 @@ fn a_pictures_coded_rows_below_its_crop_are_staged_for_its_caches() {
         device: p.device(),
         queue: None,
         buffer: None,
-        unmade: false,
     };
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
     let (luma, chroma) = (buffer(&p, 16384, PRIVATE), buffer(&p, 16384, PRIVATE));

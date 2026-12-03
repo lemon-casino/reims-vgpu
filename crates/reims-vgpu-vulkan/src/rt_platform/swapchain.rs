@@ -132,6 +132,20 @@ fn retire_clear(texture: &RtObj<RtTexture>) -> Flight {
     }
 }
 
+/// Whether `REIMS_VGPU_NVIDIA_FIFO_WARMUP` enables the opt-in Windows NVIDIA first-frame FIFO
+/// warmup before switching to MAILBOX (`1`, `true`, `yes` or `on`, case-insensitive).
+#[cfg(target_os = "windows")]
+fn nvidia_fifo_warmup_enabled() -> bool {
+    std::env::var("REIMS_VGPU_NVIDIA_FIFO_WARMUP")
+        .ok()
+        .is_some_and(|v| {
+            let v = v.trim();
+            ["1", "true", "yes", "on"]
+                .iter()
+                .any(|on| v.eq_ignore_ascii_case(on))
+        })
+}
+
 /// One image of the swapchain.
 struct Image {
     /// rt's drawable texture over it.
@@ -210,6 +224,9 @@ pub struct RtSwapchain {
     /// The queue a retire commits its clears on ([`RtSwapchain::settle_acquired`]), made at the
     /// first.
     settling: Option<rt::CommandQueue>,
+    /// Opt-in Windows NVIDIA workaround (`REIMS_VGPU_NVIDIA_FIFO_WARMUP=1`): initialize a
+    /// MAILBOX swapchain with one FIFO frame, then recreate as MAILBOX after the first present.
+    warmup_fifo: bool,
 }
 
 impl std::fmt::Debug for RtSwapchain {
@@ -314,6 +331,12 @@ impl RtSwapchain {
             unsafe { surface_api.get_physical_device_surface_present_modes(physical, surface) }
                 .map_err(|e| destroy(refused("vkGetPhysicalDeviceSurfacePresentModesKHR", e)))?;
         let mode = present_mode(&modes);
+        #[cfg(target_os = "windows")]
+        let warmup_fifo = mode == vk::PresentModeKHR::MAILBOX
+            && device.facts().vendor_id == 0x10de
+            && nvidia_fifo_warmup_enabled();
+        #[cfg(not(target_os = "windows"))]
+        let warmup_fifo = false;
         // SAFETY: a valid create info, on rt's live device.
         let fence = unsafe { vk.create_fence(&vk::FenceCreateInfo::default(), None) }
             .map_err(|e| destroy(refused("vkCreateFence", e)))?;
@@ -339,6 +362,7 @@ impl RtSwapchain {
             refusing: false,
             told: None,
             settling: None,
+            warmup_fifo,
         })
     }
 
@@ -434,9 +458,19 @@ impl RtSwapchain {
         answer == vk::TRUE
     }
 
-    /// Whether the swapchain presents with MAILBOX (else FIFO).
+    /// The present mode currently used to build the swapchain: FIFO during the optional Windows
+    /// NVIDIA warmup frame, else the preferred [`Self::mode`].
+    fn active_mode(&self) -> vk::PresentModeKHR {
+        if self.warmup_fifo {
+            vk::PresentModeKHR::FIFO
+        } else {
+            self.mode
+        }
+    }
+
+    /// Whether the swapchain currently presents with MAILBOX (else FIFO).
     pub fn is_mailbox(&self) -> bool {
-        self.mode == vk::PresentModeKHR::MAILBOX
+        self.active_mode() == vk::PresentModeKHR::MAILBOX
     }
 
     /// Whether each present signals a fence of its own (the module doc).
@@ -810,7 +844,17 @@ impl RtSwapchain {
             fences.presented(image.presented, fence, presented);
         }
         match presented {
-            Ok(suboptimal) => self.stale |= suboptimal,
+            Ok(suboptimal) => {
+                self.stale |= suboptimal;
+                if self.warmup_fifo {
+                    self.warmup_fifo = false;
+                    self.stale = true;
+                    log::info!(
+                        target: TARGET,
+                        "window swapchain finished Windows NVIDIA FIFO warmup; switching to MAILBOX"
+                    );
+                }
+            }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.stale = true,
             Err(e) => {
                 self.note("vkQueuePresentKHR", e);
@@ -1130,7 +1174,7 @@ impl RtSwapchain {
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(caps.current_transform)
             .composite_alpha(alpha)
-            .present_mode(self.mode)
+            .present_mode(self.active_mode())
             .clipped(true)
             .old_swapchain(old);
         let began = window_times::on().then(trace::now);

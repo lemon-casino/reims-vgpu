@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   sync:
-    if: github.repository == 'reims-go/reims-vgpu'
+    if: github.repository == 'lemon-casino/reims-vgpu'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
@@ -28,8 +28,8 @@ jobs:
           TARGET_BRANCH: intel-vm-suspend
           UPSTREAM_REPO: steelbrain/reims-vgpu
           UPSTREAM_BRANCH: master
-          GIT_AUTHOR_NAME: YXC0915
-          GIT_AUTHOR_EMAIL: 62410385+yxc0915@users.noreply.github.com
+          GIT_AUTHOR_NAME: Lemon
+          GIT_AUTHOR_EMAIL: 1599456917@qq.com
           GIT_COMMITTER_NAME: 'github-actions[bot]'
           GIT_COMMITTER_EMAIL: '41898282+github-actions[bot]@users.noreply.github.com'
           GIT_TERMINAL_PROMPT: '0'

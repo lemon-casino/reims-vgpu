@@ -619,6 +619,11 @@ fi
 
 # ------------------------------------------------------------------ sources
 
+qemu_is_submodule() {
+  [[ -f "$ROOT/.gitmodules" ]] &&
+    git -C "$ROOT" ls-tree HEAD vendor/qemu 2>/dev/null | grep -q '^160000 '
+}
+
 # vendor/qemu at the commit this checkout names: shallow, else whole (a server
 # that refuses a shallow fetch of a commit by its hash).
 fetch_qemu() {
@@ -634,12 +639,15 @@ if [[ $SKIP_QEMU == 0 ]]; then
   gitdir="$(git -C "$ROOT" rev-parse --absolute-git-dir)"
   commondir="$(cd "$ROOT" && cd "$(git rev-parse --git-common-dir)" && pwd)"
   if [[ ! -f "$ROOT/vendor/qemu/configure" ]]; then
+    if ! qemu_is_submodule; then
+      die "vendor/qemu/configure is missing from this checkout"
+    fi
     if [[ "$gitdir" != "$commondir" ]]; then
       die "this is a git worktree, and vendor/qemu is empty: run $SELF in the main checkout, or clone vendor/qemu into this worktree yourself"
     fi
     say "Fetching QEMU's source (vendor/qemu, without its own submodules)"
     fetch_qemu
-  elif [[ $UPDATE == 1 && "$gitdir" == "$commondir" ]]; then
+  elif [[ $UPDATE == 1 && "$gitdir" == "$commondir" ]] && qemu_is_submodule; then
     fetch_qemu
   fi
 fi
@@ -755,7 +763,11 @@ if [[ $SKIP_QEMU == 0 ]]; then
   # there where its source has no version tag, as this shallow fetch's has
   # none, where the QEMU before made it in the build, and the build then
   # stopped on the missing header (docs/lessons.md).
-  QEMU_SOURCE=$(git -C "$ROOT/vendor/qemu" rev-parse HEAD) || die "could not read vendor/qemu's commit"
+  if [[ -e "$ROOT/vendor/qemu/.git" ]]; then
+    QEMU_SOURCE=$(git -C "$ROOT/vendor/qemu" rev-parse HEAD) || die "could not read vendor/qemu's commit"
+  else
+    QEMU_SOURCE=$(git -C "$ROOT" rev-parse HEAD:vendor/qemu) || die "could not read vendor/qemu's tree"
+  fi
   [[ "$(cat "$BUILD/qemu-source" 2>/dev/null)" == "$QEMU_SOURCE" ]] || rm -rf "$BUILD"
   mkdir -p "$BUILD"
   # No docs and no test suite: users run QEMU, not its tests.

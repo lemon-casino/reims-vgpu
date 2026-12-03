@@ -4,6 +4,8 @@
 //! shutdown request with the power-off action, which the guest is not asked about). So the window
 //! asks first, in a question of the host OS's own over the window ([`QUESTION`], [`DETAIL`]), with
 //! two answers: [`CANCEL`], the default, keeps the VM running, and [`TURN_OFF`] tells the host.
+//! A Windows VM started by Reims-Go can hand the question to its client
+//! instead. The client then handles the chosen action.
 //!
 //! **When it asks** ([`Asks::request`]): only where the host would hear of the close, while the
 //! window lives (the display's release takes the host's callbacks back) and the host gave a close
@@ -55,6 +57,9 @@ pub(crate) enum Answer {
     Cancel,
     /// No question could show: nothing happens, as for Cancel, and the OS's side logs why.
     Unshown,
+    /// Reims-Go's dialog handles the close.
+    #[cfg(target_os = "windows")]
+    Delegated,
 }
 
 /// The process's questions: whether one is open, and whether the person has chosen Turn Off.
@@ -108,6 +113,8 @@ pub(crate) fn answered(answer: Answer) -> bool {
         Answer::TurnOff => "the person chose Turn Off: the host turns the VM off",
         Answer::Cancel => "the close is cancelled, or its window ended: the host is not told",
         Answer::Unshown => "no question showed: the host is not told, and the VM runs on",
+        #[cfg(target_os = "windows")]
+        Answer::Delegated => "the close question was handed to Reims-Go",
     };
     log::info!(target: "reims_vgpu_window", "{said}");
     tell
@@ -144,5 +151,13 @@ mod tests {
         assert_eq!(unshown.request(true), Step::Ask);
         assert!(!unshown.answered(Answer::Unshown));
         assert_eq!(unshown.request(true), Step::Ask);
+
+        #[cfg(target_os = "windows")]
+        {
+            let mut delegated = Asks::default();
+            assert_eq!(delegated.request(true), Step::Ask);
+            assert!(!delegated.answered(Answer::Delegated));
+            assert_eq!(delegated.request(true), Step::Ask);
+        }
     }
 }

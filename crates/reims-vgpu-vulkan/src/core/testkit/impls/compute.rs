@@ -7,10 +7,10 @@ use super::super::calllog::Arg;
 use super::super::objects::{Fk, Model, kind};
 use super::super::platform::FakePlatform;
 use super::res_ids;
-use crate::core::platform::Platform;
 use crate::core::platform::compute::*;
 use crate::core::platform::stage::{FillEnd, held};
 use crate::core::platform::types::NsErrorText;
+use crate::core::platform::{Encoded, Platform};
 use crate::core::raise::{OnFault, RaiseResult};
 use crate::core::testkit::script::{Policy, Step};
 
@@ -18,16 +18,42 @@ use crate::core::testkit::script::{Policy, Step};
 const SKIPPED: &str = "a dispatch of it was skipped: its stage's fill failed or breached";
 
 impl Fk<kind::ComputeEncoder> {
-    /// A dispatch, logged: the script's outcome. One refused for a stage ([`Step::Stage`]) waits
-    /// for the stage's fill and is made once more after the fill filled the store, as the rt
-    /// platform's dispatch ([`held`]); otherwise it is answered as refused, encoding nothing
+    /// A compute command: logged, with the script's death or raise answered as [`Fk::act`]
+    /// answers them; refused, recording nothing, where the script answers nil for it
+    /// ([`Step::Nil`], the platform's refusal of the command), else recorded.
+    fn compute_act(
+        &self,
+        policy: Policy,
+        sel: &'static str,
+        args: Vec<Arg>,
+    ) -> RaiseResult<Encoded> {
+        let step = self.call(sel, args);
+        step.throws(policy, sel)?;
+        Ok(if step.is_nil() {
+            Encoded::REFUSED
+        } else {
+            Encoded::RECORDED
+        })
+    }
+
+    /// A dispatch, logged: the script's outcome, as [`Self::compute_act`]'s. One refused for a
+    /// stage ([`Step::Stage`]) waits for the stage's fill and is made once more after the fill
+    /// filled the store, as the rt platform's dispatch ([`held`]); otherwise it is answered as
+    /// refused, encoding nothing
     /// ([`FakeStages::refused`](crate::core::testkit::stages::FakeStages::refused)), and after a
     /// fill that failed or breached its command buffer fails, as the rt platform's
     /// ([`Self::fail_its_command_buffer`]).
-    fn dispatch(&self, sel: &'static str, args: Vec<Arg>) -> RaiseResult<()> {
+    fn dispatch(&self, sel: &'static str, args: Vec<Arg>) -> RaiseResult<Encoded> {
         let stage = match self.call(sel, args) {
             Step::Stage(stage) => stage,
-            step => return step.throws(Policy::Caught, sel),
+            step => {
+                step.throws(Policy::Caught, sel)?;
+                return Ok(if step.is_nil() {
+                    Encoded::REFUSED
+                } else {
+                    Encoded::RECORDED
+                });
+            }
         };
         let stages = self.world().stages();
         let mut refusal = Some(stage);
@@ -41,8 +67,9 @@ impl Fk<kind::ComputeEncoder> {
             if let Some(FillEnd::Failed | FillEnd::Breached) = refused.fill {
                 self.fail_its_command_buffer();
             }
+            return Ok(Encoded::REFUSED);
         }
-        Ok(())
+        Ok(Encoded::RECORDED)
     }
 
     /// Fails the command buffer that made it with Metal's `MTLCommandBufferErrorInternal` (1),
@@ -71,7 +98,26 @@ impl Fk<kind::ComputeEncoder> {
 }
 
 impl ComputeEncoder<FakePlatform> for Fk<kind::ComputeEncoder> {
-    fn encode(&self, on: OnFault, cmd: ComputeCmd<'_, FakePlatform>) -> RaiseResult<()> {
+    /// Logged as [`Self::encode`] logs `updateFence:`, with the script's death or raise answered
+    /// as [`Fk::act`] answers them; refused, recording nothing, where the script answers nil for
+    /// it ([`Step::Nil`], the platform's refusal of the command), else recorded.
+    fn update_fence(
+        &self,
+        on: OnFault,
+        fence: &<FakePlatform as Platform>::Fence,
+    ) -> RaiseResult<Encoded> {
+        let _ = on;
+        let step = self.call("updateFence:", vec![Arg::obj(fence)]);
+        step.throws(Policy::Caught, "updateFence:")?;
+        Ok(if step.is_nil() {
+            Encoded::REFUSED
+        } else {
+            Encoded::RECORDED
+        })
+    }
+
+    /// Each command is logged, then answered as the script says ([`Self::compute_act`]).
+    fn encode(&self, on: OnFault, cmd: ComputeCmd<'_, FakePlatform>) -> RaiseResult<Encoded> {
         let sel = cmd.selector();
         match cmd {
             ComputeCmd::DispatchThreadgroups {
@@ -109,19 +155,19 @@ impl ComputeEncoder<FakePlatform> for Fk<kind::ComputeEncoder> {
             ComputeCmd::DispatchThreadsIndirect {
                 indirect_buffer,
                 indirect_buffer_offset,
-            } => self.act(
+            } => self.compute_act(
                 Policy::Caught,
                 sel,
                 vec![Arg::opt(indirect_buffer), Arg::U64(indirect_buffer_offset)],
             ),
-            ComputeCmd::EncodeStartDoWhile => self.act(Policy::Caught, sel, vec![]),
-            ComputeCmd::EncodeStartElse => self.act(Policy::Caught, sel, vec![]),
+            ComputeCmd::EncodeStartDoWhile => self.compute_act(Policy::Caught, sel, vec![]),
+            ComputeCmd::EncodeStartElse => self.compute_act(Policy::Caught, sel, vec![]),
             ComputeCmd::EncodeStartIf {
                 buffer,
                 offset,
                 comparison,
                 reference_value,
-            } => self.act(
+            } => self.compute_act(
                 Policy::Caught,
                 sel,
                 vec![
@@ -136,7 +182,7 @@ impl ComputeEncoder<FakePlatform> for Fk<kind::ComputeEncoder> {
                 offset,
                 comparison,
                 reference_value,
-            } => self.act(
+            } => self.compute_act(
                 Policy::Caught,
                 sel,
                 vec![
@@ -146,12 +192,12 @@ impl ComputeEncoder<FakePlatform> for Fk<kind::ComputeEncoder> {
                     Arg::U32(reference_value),
                 ],
             ),
-            ComputeCmd::EndEncoding => self.act(Policy::On(on), sel, vec![]),
+            ComputeCmd::EndEncoding => self.compute_act(Policy::On(on), sel, vec![]),
             ComputeCmd::ExecuteCommandsIndirect {
                 indirect_commandbuffer,
                 indirect_range_buffer,
                 indirect_buffer_offset,
-            } => self.act(
+            } => self.compute_act(
                 Policy::Caught,
                 sel,
                 vec![
@@ -163,7 +209,7 @@ impl ComputeEncoder<FakePlatform> for Fk<kind::ComputeEncoder> {
             ComputeCmd::ExecuteCommandsInBuffer {
                 indirect_command_buffer,
                 execution_range,
-            } => self.act(
+            } => self.compute_act(
                 Policy::Caught,
                 sel,
                 vec![
@@ -172,24 +218,24 @@ impl ComputeEncoder<FakePlatform> for Fk<kind::ComputeEncoder> {
                 ],
             ),
             ComputeCmd::CompressedTextureReinterpretationFlush => {
-                self.act(Policy::Caught, sel, vec![])
+                self.compute_act(Policy::Caught, sel, vec![])
             }
             ComputeCmd::MemoryBarrierWithResources { resources } => {
-                self.act(Policy::Caught, sel, vec![res_ids(resources)])
+                self.compute_act(Policy::Caught, sel, vec![res_ids(resources)])
             }
-            ComputeCmd::MemoryBarrierWithScope { scope } => self.act(
+            ComputeCmd::MemoryBarrierWithScope { scope } => self.compute_act(
                 Policy::Caught,
                 "memoryBarrierWithScope:",
                 vec![Arg::U64(scope)],
             ),
             ComputeCmd::SetBufferOffset { offset, index } => {
-                self.act(Policy::Caught, sel, vec![Arg::U64(offset), Arg::U64(index)])
+                self.compute_act(Policy::Caught, sel, vec![Arg::U64(offset), Arg::U64(index)])
             }
             ComputeCmd::SetBufferOffsetAttributeStride {
                 offset,
                 stride,
                 index,
-            } => self.act(
+            } => self.compute_act(
                 Policy::Caught,
                 sel,
                 vec![Arg::U64(offset), Arg::U64(stride), Arg::U64(index)],
@@ -199,7 +245,7 @@ impl ComputeEncoder<FakePlatform> for Fk<kind::ComputeEncoder> {
                 offsets,
                 strides,
                 range,
-            } => self.act(
+            } => self.compute_act(
                 Policy::Caught,
                 sel,
                 vec![
@@ -213,7 +259,7 @@ impl ComputeEncoder<FakePlatform> for Fk<kind::ComputeEncoder> {
                 buffers,
                 offsets,
                 range,
-            } => self.act(
+            } => self.compute_act(
                 Policy::Caught,
                 sel,
                 vec![
@@ -223,17 +269,17 @@ impl ComputeEncoder<FakePlatform> for Fk<kind::ComputeEncoder> {
                 ],
             ),
             ComputeCmd::SetComputePipelineState { state } => {
-                self.act(Policy::Caught, sel, vec![Arg::opt(state)])
+                self.compute_act(Policy::Caught, sel, vec![Arg::opt(state)])
             }
             ComputeCmd::SetImageblockWidth { width, height } => {
-                self.act(Policy::Caught, sel, vec![Arg::U64(width), Arg::U64(height)])
+                self.compute_act(Policy::Caught, sel, vec![Arg::U64(width), Arg::U64(height)])
             }
             ComputeCmd::SetSamplerStatesLodClamps {
                 samplers,
                 lod_min_clamps,
                 lod_max_clamps,
                 range,
-            } => self.act(
+            } => self.compute_act(
                 Policy::Caught,
                 sel,
                 vec![
@@ -243,39 +289,39 @@ impl ComputeEncoder<FakePlatform> for Fk<kind::ComputeEncoder> {
                     Arg::val(&range),
                 ],
             ),
-            ComputeCmd::SetSamplerStates { samplers, range } => self.act(
+            ComputeCmd::SetSamplerStates { samplers, range } => self.compute_act(
                 Policy::Caught,
                 sel,
                 vec![Arg::objs(samplers), Arg::val(&range)],
             ),
             ComputeCmd::SetStageInRegion { region } => {
-                self.act(Policy::Caught, sel, vec![Arg::val(&region)])
+                self.compute_act(Policy::Caught, sel, vec![Arg::val(&region)])
             }
             ComputeCmd::SetStageInRegionIndirect {
                 indirect_buffer,
                 indirect_buffer_offset,
-            } => self.act(
+            } => self.compute_act(
                 Policy::Caught,
                 sel,
                 vec![Arg::obj(indirect_buffer), Arg::U64(indirect_buffer_offset)],
             ),
-            ComputeCmd::SetTexture { texture, index } => self.act(
+            ComputeCmd::SetTexture { texture, index } => self.compute_act(
                 Policy::Caught,
                 sel,
                 vec![Arg::opt(texture), Arg::U64(index)],
             ),
-            ComputeCmd::SetTextures { textures, range } => self.act(
+            ComputeCmd::SetTextures { textures, range } => self.compute_act(
                 Policy::Caught,
                 sel,
                 vec![Arg::objs(textures), Arg::val(&range)],
             ),
             ComputeCmd::SetThreadgroupMemoryLength { length, index } => {
-                self.act(Policy::Caught, sel, vec![Arg::U64(length), Arg::U64(index)])
+                self.compute_act(Policy::Caught, sel, vec![Arg::U64(length), Arg::U64(index)])
             }
             ComputeCmd::SetVisibleFunctionTable {
                 function_table,
                 buffer_index,
-            } => self.act(
+            } => self.compute_act(
                 Policy::Caught,
                 sel,
                 vec![Arg::opt(function_table), Arg::U64(buffer_index)],
@@ -283,22 +329,24 @@ impl ComputeEncoder<FakePlatform> for Fk<kind::ComputeEncoder> {
             ComputeCmd::SetVisibleFunctionTables {
                 function_tables,
                 range,
-            } => self.act(
+            } => self.compute_act(
                 Policy::Caught,
                 sel,
                 vec![Arg::objs(function_tables), Arg::val(&range)],
             ),
             ComputeCmd::UpdateFence { fence } => {
-                self.act(Policy::Caught, "updateFence:", vec![Arg::obj(fence)])
+                self.compute_act(Policy::Caught, "updateFence:", vec![Arg::obj(fence)])
             }
-            ComputeCmd::UseHeaps { heaps } => self.act(Policy::Caught, sel, vec![Arg::objs(heaps)]),
-            ComputeCmd::UseResources { resources, usage } => self.act(
+            ComputeCmd::UseHeaps { heaps } => {
+                self.compute_act(Policy::Caught, sel, vec![Arg::objs(heaps)])
+            }
+            ComputeCmd::UseResources { resources, usage } => self.compute_act(
                 Policy::Caught,
                 sel,
                 vec![res_ids(resources), Arg::U64(usage)],
             ),
             ComputeCmd::WaitForFence { fence } => {
-                self.act(Policy::Caught, "waitForFence:", vec![Arg::obj(fence)])
+                self.compute_act(Policy::Caught, "waitForFence:", vec![Arg::obj(fence)])
             }
         }
     }

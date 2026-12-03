@@ -359,6 +359,52 @@ mod tests {
         assert_eq!(cb2.status(), CommandBufferStatus::COMPLETED);
     }
 
+    /// A render command is refused, recording nothing, where the script answers nil for it, and
+    /// recorded otherwise; so is a run of draws, refused where any of its commands is
+    #[test]
+    fn a_render_command_the_script_answers_nil_is_refused() {
+        use crate::core::platform::Encoded;
+        use crate::core::platform::render::{RenderCmd, RenderEncoder, VertexDraw};
+        const DRAW: &str = "drawPrimitives:vertexStart:vertexCount:";
+        let p = FakePlatform::new();
+        let q = p.device().new_command_queue().unwrap();
+        let cb = q.command_buffer(OnFault::Die).unwrap().unwrap();
+        let pass = p.new_render_pass_descriptor();
+        let e = cb.render_encoder(OnFault::Die, &pass).unwrap().unwrap();
+        let draw = VertexDraw {
+            buffer: None,
+            offset: 0,
+            index: 0,
+            primitive_type: 3,
+            vertex_start: 0,
+            vertex_count: 3,
+        };
+        p.script().push(DRAW, Step::Nil);
+        assert_eq!(
+            e.encode(OnFault::Die, draw.primitives()),
+            Ok(Encoded::REFUSED)
+        );
+        assert_eq!(
+            e.encode(OnFault::Die, draw.primitives()),
+            Ok(Encoded::RECORDED)
+        );
+        p.script().push(DRAW, Step::Default);
+        p.script().push(DRAW, Step::Nil);
+        assert_eq!(
+            e.encode_draws(OnFault::Die, &[draw, draw, draw]),
+            Ok(Encoded::REFUSED)
+        );
+        assert_eq!(p.call_log().count(DRAW), 5, "every draw sent");
+        assert_eq!(
+            e.encode_draws(OnFault::Die, &[draw, draw]),
+            Ok(Encoded::RECORDED)
+        );
+        assert_eq!(
+            e.encode(OnFault::Die, RenderCmd::EndEncoding),
+            Ok(Encoded::RECORDED)
+        );
+    }
+
     /// A device answers the fake's default caps until a test sets its own
     #[test]
     fn device_caps() {
@@ -486,6 +532,35 @@ mod tests {
         assert!(e.wait_until_signaled_value(5, 0));
     }
 
+    /// A compute command is refused, recording nothing, where the script answers nil for it, and
+    /// recorded otherwise: a dispatch and any other command alike.
+    #[test]
+    fn a_compute_command_the_script_answers_nil_is_refused() {
+        use crate::core::platform::Encoded;
+        use crate::core::platform::compute::{ComputeCmd, ComputeEncoder};
+        const DISPATCH: &str = "dispatchThreadgroups:threadsPerThreadgroup:";
+        const BARRIER: &str = "memoryBarrierWithScope:";
+        let p = FakePlatform::new();
+        let q = p.device().new_command_queue().unwrap();
+        let cb = q.command_buffer(OnFault::Die).unwrap().unwrap();
+        let e = cb.compute_encoder(OnFault::Die).unwrap().unwrap();
+        let dispatch = || ComputeCmd::DispatchThreadgroups {
+            threadgroups_per_grid: MtlSize::new(1, 1, 1),
+            threads_per_threadgroup: MtlSize::new(1, 1, 1),
+        };
+        p.script().push(DISPATCH, Step::Nil);
+        assert_eq!(e.encode(OnFault::Die, dispatch()), Ok(Encoded::REFUSED));
+        assert_eq!(e.encode(OnFault::Die, dispatch()), Ok(Encoded::RECORDED));
+        p.script().push(BARRIER, Step::Nil);
+        let barrier = ComputeCmd::MemoryBarrierWithScope { scope: 1 };
+        assert_eq!(e.encode(OnFault::Die, barrier), Ok(Encoded::REFUSED));
+        assert_eq!(p.call_log().count(DISPATCH), 2, "every dispatch sent");
+        assert_eq!(
+            e.encode(OnFault::Die, ComputeCmd::EndEncoding),
+            Ok(Encoded::RECORDED)
+        );
+    }
+
     /// A no-copy buffer the device refuses, by either maker, nil or raised, drops its deallocator
     /// unrun before the make returns, on the caller's thread, as the Vulkan platform does (core's
     /// `NoCopyDeallocator`).
@@ -545,5 +620,357 @@ mod tests {
         let made = d.new_heap_over_host_memory(bytes, &desc, Some(watch.deallocator()));
         assert!(made.unwrap().heap.is_none());
         assert!(watch.dropped_unrun_here());
+    }
+
+    /// A visible function table rt would refuse is nil, as the Vulkan platform answers it, and
+    /// the call is still sent: rt's length rule, the table's header and four bytes an entry past
+    /// `MAX_BUFFER_LENGTH`, refuses any count whose words overflow (a guest's count of
+    /// 0x40a3_ca00_0000_0000 among them) and one entry past the longest table it makes. A table
+    /// within the rule is made with its entries.
+    #[test]
+    fn a_function_table_rt_refuses_is_nil() {
+        use super::resource::rt_refuses_function_table;
+        use crate::core::platform::function_table::VisibleFunctionTable;
+        use crate::core::platform::resource::ComputePipeline;
+        const SEL: &str = "newVisibleFunctionTableWithDescriptor:";
+        let header = metal2vulkan::bind::function_table_entry_offset(0);
+        let most = (metal2vulkan_runtime::MAX_BUFFER_LENGTH - header) / 4;
+        assert!(
+            !rt_refuses_function_table(most),
+            "rt makes {most:#x} entries"
+        );
+        assert!(
+            rt_refuses_function_table(most + 1),
+            "rt refuses {:#x}",
+            most + 1
+        );
+        let p = FakePlatform::new();
+        let pipeline = p
+            .device()
+            .new_compute_pipeline_state_for_function(None)
+            .unwrap()
+            .unwrap();
+        let refused = [u64::MAX, 0x40a3_ca00_0000_0000, most + 1];
+        for count in refused {
+            let made = pipeline.new_visible_function_table(count).unwrap();
+            assert!(made.is_none(), "{count:#x} entries");
+        }
+        assert_eq!(p.call_log().count(SEL), refused.len(), "every make sent");
+        let table = pipeline.new_visible_function_table(3).unwrap().unwrap();
+        assert_eq!(table.entries(), vec![None; 3]);
+        assert_eq!(table.allocated_size(), 256 + 8 * 3);
+    }
+
+    /// A texture placed in a heap is made where the Vulkan platform places one: at a multiple of
+    /// the fake's alignment, 16 KiB, with all its bytes inside the heap. One off the alignment,
+    /// past the heap's end, at an offset past it or whose end overflows is nil, as the platform
+    /// answers it, and its call is still sent
+    #[test]
+    fn a_heap_texture_off_its_alignment_or_past_its_heap_is_nil() {
+        use crate::core::platform::resource::Heap;
+        const SEL: &str = "newTextureWithDescriptor:offset:";
+        let p = FakePlatform::new();
+        let desc = HeapDesc {
+            size: 0x1_0000,
+            heap_type: 1,
+            options: vec![OptionSet::ResourceOptions(0)],
+            pinned_gpu_address: None,
+        };
+        let heap = p.device().new_heap(&desc).unwrap().heap.unwrap();
+        // 64 x 64 texels of 4 bytes: 16 KiB, one block of the fake's.
+        let td = p.texture_descriptor(&TextureDesc {
+            width: 64,
+            height: 64,
+            pixel_format: 80,
+            ..TextureDesc::default()
+        });
+        for offset in [0, 0x4000, 0xc000] {
+            assert!(
+                heap.new_texture(&td, offset).unwrap().is_some(),
+                "{offset:#x}"
+            );
+        }
+        let refused = [0x1000, 0x4004, 0x1_0000, 0x1_4000, u64::MAX - 0x3fff];
+        for offset in refused {
+            assert!(
+                heap.new_texture(&td, offset).unwrap().is_none(),
+                "{offset:#x}"
+            );
+        }
+        assert_eq!(
+            p.call_log().count(SEL),
+            3 + refused.len(),
+            "every make sent"
+        );
+    }
+
+    /// A placement heap places a resource of its modes: a texture whose descriptor sets other
+    /// modes, a buffer of other modes or off 256 bytes, and any resource of an automatic heap,
+    /// are nil, as the Vulkan platform answers them; a descriptor that sets no options takes the
+    /// heap's
+    #[test]
+    fn a_heap_places_only_resources_of_its_modes_and_type() {
+        use crate::core::platform::resource::Heap;
+        let p = FakePlatform::new();
+        let heap = |heap_type: i64| {
+            let desc = HeapDesc {
+                size: 0x1_0000,
+                heap_type,
+                options: vec![OptionSet::ResourceOptions(2 << 4)],
+                pinned_gpu_address: None,
+            };
+            p.device().new_heap(&desc).unwrap().heap.unwrap()
+        };
+        let (placement, automatic) = (heap(1), heap(0));
+        let texture = |options: Option<u64>| {
+            p.texture_descriptor(&TextureDesc {
+                width: 64,
+                height: 64,
+                resource_options: options,
+                ..TextureDesc::default()
+            })
+        };
+        let private = Some(2 << 4);
+        for (options, made) in [(None, true), (private, true), (Some(0), false)] {
+            let t = placement.new_texture(&texture(options), 0).unwrap();
+            assert_eq!(t.is_some(), made, "{options:?}");
+        }
+        assert!(
+            automatic
+                .new_texture(&texture(private), 0)
+                .unwrap()
+                .is_none()
+        );
+        for (options, offset, made) in [(2 << 4, 0x100, true), (0, 0, false), (2 << 4, 0x80, false)]
+        {
+            let b = placement
+                .new_buffer_of_length(0x100, options, offset)
+                .unwrap();
+            assert_eq!(b.is_some(), made, "{options:#x} at {offset:#x}");
+        }
+        assert!(
+            automatic
+                .new_buffer_of_length(0x100, 2 << 4, 0)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A view of a texture's levels and slices is made where the Vulkan platform makes one, each
+    /// range inside the texture's (a cube's six faces each a slice); one of an empty range, or
+    /// past the texture's levels or slices, is nil, and its call is still sent
+    #[test]
+    fn a_view_past_its_textures_levels_or_slices_is_nil() {
+        use crate::core::platform::types::NsRange;
+        const SEL: &str = "newTextureViewWithPixelFormat:textureType:levels:slices:";
+        let p = FakePlatform::new();
+        let d = p.device();
+        let array = p.texture_descriptor(&TextureDesc {
+            texture_type: 3,
+            width: 16,
+            height: 16,
+            mipmap_level_count: 4,
+            array_length: 3,
+            ..TextureDesc::default()
+        });
+        let t = d.new_texture(OnFault::Die, &array).unwrap().unwrap();
+        type Tex = <FakePlatform as Platform>::Texture;
+        let view = |t: &Tex, levels: (u64, u64), slices: (u64, u64)| {
+            let levels = NsRange::new(levels.0, levels.1);
+            let slices = NsRange::new(slices.0, slices.1);
+            t.new_texture_subview(70, 3, levels, slices)
+                .unwrap()
+                .is_some()
+        };
+        assert!(view(&t, (0, 4), (0, 3)));
+        assert!(view(&t, (3, 1), (2, 1)));
+        let refused = [
+            ((0, 0), (0, 1)),
+            ((3, 2), (0, 1)),
+            ((0, 1), (0, 0)),
+            ((0, 1), (2, 2)),
+            ((u64::MAX, 2), (0, 1)),
+        ];
+        for (levels, slices) in refused {
+            assert!(!view(&t, levels, slices), "{levels:?} {slices:?}");
+        }
+        let cube = p.texture_descriptor(&TextureDesc {
+            texture_type: 5,
+            width: 16,
+            height: 16,
+            ..TextureDesc::default()
+        });
+        let c = d.new_texture(OnFault::Die, &cube).unwrap().unwrap();
+        assert!(view(&c, (0, 1), (5, 1)), "a cube's sixth face");
+        assert!(!view(&c, (0, 1), (6, 1)), "past a cube's faces");
+        assert_eq!(
+            p.call_log().count(SEL),
+            4 + refused.len(),
+            "every make sent"
+        );
+    }
+
+    /// A copy or fill is refused, recording nothing, where the Vulkan platform refuses it for
+    /// where it reaches: a range past a buffer or meeting its own source, a fill of no bytes or
+    /// past its buffer, a region outside a texture, rows closer than the region's or bytes past
+    /// the buffer (each texel of RGBA8Unorm 4 bytes), and slices past a texture's; the same
+    /// commands inside are recorded
+    #[test]
+    fn a_blit_past_what_it_names_is_refused() {
+        use crate::core::platform::Encoded;
+        use crate::core::platform::blit::{BlitCmd, BlitEncoder};
+        use crate::core::platform::types::{MtlOrigin, NsRange};
+        const FILL: &str = "fillBuffer:range:value:";
+        let p = FakePlatform::new();
+        let d = p.device();
+        let q = d.new_command_queue().unwrap();
+        let cb = q.command_buffer(OnFault::Die).unwrap().unwrap();
+        let e = cb.blit_encoder(OnFault::Die).unwrap().unwrap();
+        let a = d
+            .new_buffer_of_length(OnFault::Die, 0x1000, 0)
+            .unwrap()
+            .unwrap();
+        let b = d
+            .new_buffer_of_length(OnFault::Die, 0x1000, 0)
+            .unwrap()
+            .unwrap();
+        let td = p.texture_descriptor(&TextureDesc {
+            width: 16,
+            height: 16,
+            ..TextureDesc::default()
+        });
+        let t = d.new_texture(OnFault::Die, &td).unwrap().unwrap();
+        let u = d.new_texture(OnFault::Die, &td).unwrap().unwrap();
+        let copy = |from: u64, to: u64, size: u64| BlitCmd::CopyBufferToBuffer {
+            source_buffer: Some(&a),
+            source_offset: from,
+            destination_buffer: Some(&b),
+            destination_offset: to,
+            size,
+        };
+        let fill = |location: u64, length: u64| BlitCmd::FillBuffer {
+            buffer: &a,
+            range: NsRange::new(location, length),
+            value: 0,
+        };
+        let upload = |offset: u64, bytes_per_row: u64, size: MtlSize, origin: MtlOrigin| {
+            BlitCmd::CopyBufferToTexture {
+                source_buffer: &a,
+                source_offset: offset,
+                source_bytes_per_row: bytes_per_row,
+                source_bytes_per_image: 0x400,
+                source_size: size,
+                destination_texture: &t,
+                destination_slice: 0,
+                destination_level: 0,
+                destination_origin: origin,
+            }
+        };
+        let slices = |level: u64, levels: u64| BlitCmd::CopyTextureSlices {
+            source_texture: &t,
+            source_slice: 0,
+            source_level: level,
+            destination_texture: &u,
+            destination_slice: 0,
+            destination_level: level,
+            slice_count: 1,
+            level_count: levels,
+        };
+        let (at, whole) = (MtlOrigin::new(0, 0, 0), MtlSize::new(16, 16, 1));
+        let recorded = [
+            copy(0, 0x800, 0x800),
+            fill(0, 0x1000),
+            upload(0, 64, whole, at),
+            upload(0x400, 64, MtlSize::new(8, 8, 1), MtlOrigin::new(8, 8, 0)),
+            slices(0, 1),
+        ];
+        for cmd in recorded {
+            assert_eq!(e.encode(OnFault::Die, cmd), Ok(Encoded::RECORDED));
+        }
+        let same = BlitCmd::CopyBufferToBuffer {
+            source_buffer: Some(&a),
+            source_offset: 0,
+            destination_buffer: Some(&a),
+            destination_offset: 0x10,
+            size: 0x20,
+        };
+        let refused = [
+            copy(0x800, 0, 0x801),
+            copy(0, u64::MAX, 2),
+            same,
+            fill(0, 0),
+            fill(0xf00, 0x101),
+            upload(0, 60, whole, at),
+            upload(2, 64, whole, at),
+            upload(0xc04, 64, whole, at),
+            upload(0, 64, whole, MtlOrigin::new(1, 0, 0)),
+            slices(0, 2),
+            slices(1, 1),
+        ];
+        for cmd in refused {
+            assert_eq!(e.encode(OnFault::Die, cmd), Ok(Encoded::REFUSED));
+        }
+        assert_eq!(p.call_log().count(FILL), 3, "every fill sent");
+    }
+
+    /// A texture over a buffer is made where the Vulkan platform makes one: 2D of one level,
+    /// rows a whole number of texels apart and at least a row, from an offset of whole texels,
+    /// every texel inside the buffer (RGBA8Unorm's of 4 bytes); one of another shape, off the
+    /// texels or past the buffer is nil, and its call is still sent. The tiled form takes more
+    /// than one level by the same rows
+    #[test]
+    fn a_texture_over_a_buffer_off_its_texels_or_past_the_buffer_is_nil() {
+        const SEL: &str = "newTextureWithDescriptor:offset:bytesPerRow:";
+        let p = FakePlatform::new();
+        let d = p.device();
+        let b = d
+            .new_buffer_of_length(OnFault::Die, 0x1000, 0)
+            .unwrap()
+            .unwrap();
+        let over = |desc: TextureDesc, offset: u64, bytes_per_row: u64| {
+            let td = p.texture_descriptor(&desc);
+            (b.new_texture(OnFault::Die, &td, offset, bytes_per_row)
+                .unwrap())
+            .is_some()
+        };
+        let plain = TextureDesc {
+            width: 16,
+            height: 16,
+            ..TextureDesc::default()
+        };
+        // 16 rows of 64 bytes, 256 apart: 15 * 256 + 64 bytes from the offset.
+        assert!(over(plain, 0, 256));
+        assert!(over(plain, 0x1000 - 15 * 256 - 64, 256));
+        let array = TextureDesc {
+            texture_type: 3,
+            array_length: 2,
+            ..plain
+        };
+        let levels = TextureDesc {
+            mipmap_level_count: 2,
+            ..plain
+        };
+        let refused = [
+            (plain, 0, 60),
+            (plain, 2, 256),
+            (plain, 0, 258),
+            (plain, 0x1000 - 15 * 256 - 60, 256),
+            (array, 0, 256),
+            (levels, 0, 256),
+        ];
+        for (desc, offset, bytes_per_row) in refused {
+            assert!(
+                !over(desc, offset, bytes_per_row),
+                "{desc:?} {offset:#x} {bytes_per_row}"
+            );
+        }
+        assert_eq!(
+            p.call_log().count(SEL),
+            2 + refused.len(),
+            "every make sent"
+        );
+        let levels = p.texture_descriptor(&levels);
+        assert!(b.new_tiled_texture(&levels, 0, 256).unwrap().is_some());
+        assert!(b.new_tiled_texture(&levels, 0x100, 256).unwrap().is_none());
     }
 }

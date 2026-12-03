@@ -65,6 +65,29 @@ pub fn relaying_gaps<R>(create: impl FnOnce() -> R) -> (R, bool) {
     (made, relayed)
 }
 
+/// How long a device's settle waits ([`GpuDevice::settle`]): while the command buffers it waits
+/// for settle, one after another, each within `quiet` of the one before (or of the settle's
+/// start), and `ceiling` at most in all. `notice` on, it tells its caller once how many are left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettleBounds {
+    /// The longest it waits with none of the command buffers it waits for settling.
+    pub quiet: std::time::Duration,
+    /// The longest it waits in all.
+    pub ceiling: std::time::Duration,
+    /// How long it waits before it tells its caller how many it still waits for, once.
+    pub notice: std::time::Duration,
+}
+
+/// What a device's settle that ended waited for ([`GpuDevice::settle`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settled {
+    /// How many command buffers it waited for.
+    pub waited: usize,
+    /// The longest it waited with none of them settling, the last stretch, to the settle's end,
+    /// among them.
+    pub quiet: std::time::Duration,
+}
+
 /// `id<MTLDevice>` (`id<MTLDeviceSPI>`).
 pub trait GpuDevice<P: Platform>: Handle {
     /// sel: allowLibrariesFromOtherPlatforms SPI
@@ -314,11 +337,30 @@ pub trait GpuDevice<P: Platform>: Handle {
     /// once every wait of a call of the device's for a compile that runs outside the process (a
     /// stage's fill, [`stage`](super::stage)), cancels what runs it, and starts none until
     /// [`Self::reset_ends`]: a dispatch held on one is refused, so the reset waits for no compile.
-    /// Nothing by default, where no call waits so.
+    /// The control thread's reset and the host's settle at the reset each begin and end one, which
+    /// may overlap: they nest. A command buffer made before a begin or an end whose completion
+    /// comes after it writes nothing of the GPU's back into the guest's pages the platform copied
+    /// (the rt platform's copies, "Not after a reset"). Nothing by default, where no call waits so
+    /// and the platform copies no pages.
     fn reset_begins(&self) {}
-    /// No Metal counterpart: the reset [`Self::reset_begins`] began has ended: a compile outside
-    /// the process starts again where a call asks for one. Nothing by default.
+    /// No Metal counterpart: a reset [`Self::reset_begins`] began has ended: once each begun has,
+    /// a compile outside the process starts again where a call asks for one. Nothing by default.
     fn reset_ends(&self) {}
+    /// No Metal counterpart: waits until every command buffer committed on the device before the
+    /// call has completed and run all its completed handlers, or had its commit refused: so no
+    /// work of theirs, on the GPU or in a handler (a copy of host pages merged back into its pages
+    /// among them), writes memory after it returns. The set it waits for is fixed as it begins:
+    /// command buffers committed after are not waited for. It waits while they settle, each
+    /// within `bounds.quiet` of the one before or of its start, and `bounds.ceiling` at most in
+    /// all; `bounds.notice` on, it calls `waiting` once with how many are left. How many it waited
+    /// for, and the longest it waited with none settling; else `Err` saying which bound it passed,
+    /// how many had not settled, and what the oldest of those is. The host's reset of the device
+    /// waits so (`reims-vgpu`'s graphics device's reset).
+    fn settle(
+        &self,
+        bounds: SettleBounds,
+        waiting: &mut dyn FnMut(usize),
+    ) -> Result<Settled, String>;
     /// No Metal counterpart: whether the device copies between its buffers and the guest's RAM
     /// by the RAM's host addresses ([`BlitEncoder::copy_from_guest_ram`],
     /// [`BlitEncoder::copy_to_guest_ram`]), so a copy of guest pages needs no view of them.
@@ -564,4 +606,44 @@ pub trait GpuDevice<P: Platform>: Handle {
         &self,
         desc: &FullComputePipelineDesc<'_, P>,
     ) -> Result<Option<P::ComputePipeline>, NsErrorText>;
+
+    /// Waits for all submitted GPU work on this device to complete without tearing down the device.
+    fn wait_idle(&self) {}
+
+    /// Reads the current timeline value of a non-shared `MTLEvent` (0 if unsupported).
+    fn event_signaled_value(&self, _event: &P::Event) -> u64 {
+        0
+    }
+
+    /// Restores a non-shared `MTLEvent`'s timeline value across host process restart.
+    fn event_restore_signaled_value(&self, _event: &P::Event, _value: u64) -> bool {
+        true
+    }
+
+    /// Reads the contents of a standalone GPU buffer (Shared/Managed/Private) for snapshotting.
+    /// Returns `Ok(None)` if the buffer has no backed contents or this platform does not support
+    /// readback; returns `Err(...)` if a GPU transfer fails.
+    fn read_standalone_buffer(&self, _buffer: &P::Buffer) -> Result<Option<Vec<u8>>, &'static str> {
+        Ok(None)
+    }
+
+    /// Restores the contents of a standalone GPU buffer from snapshot bytes.
+    fn write_standalone_buffer(&self, _buffer: &P::Buffer, _data: &[u8]) -> bool {
+        false
+    }
+
+    /// Reads all mip levels and array/cube slices of a standalone GPU texture into packed bytes.
+    /// Returns `Ok(None)` for non-transferable formats (MSAA, Memoryless, depth/stencil) or on
+    /// platforms without readback; returns `Err(...)` if a GPU transfer fails.
+    fn read_standalone_texture(
+        &self,
+        _texture: &P::Texture,
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        Ok(None)
+    }
+
+    /// Uploads packed mip/slice bytes back into a standalone GPU texture.
+    fn write_standalone_texture(&self, _texture: &P::Texture, _data: &[u8]) -> bool {
+        false
+    }
 }

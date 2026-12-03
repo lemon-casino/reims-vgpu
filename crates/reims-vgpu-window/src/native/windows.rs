@@ -41,26 +41,313 @@
 //!   so until it hides at the display's end: Microsoft's documentation of the call says the
 //!   taskbar then goes to the bottom of the z-order while the window is active, and that taking
 //!   the mark away leaves the window to the shell's own detection.
+//! - **Modal loops.** Moving or sizing the window, or opening its system menu, runs a modal loop
+//!   of Windows' inside the window's message (`WM_ENTERSIZEMOVE`, `WM_ENTERMENULOOP`), which holds
+//!   the UI thread until the loop ends. SDL lifts the keys it holds as the loop starts
+//!   (`SDL_ResetKeyboard`), but queues their ups, which reach the window's input only once the
+//!   loop ends, so a key held in the guest stayed held there through the loop (read from SDL
+//!   3.4.18's code, `WIN_WindowProc`). SDL calls its message hook (`SDL_SetWindowsMessageHook`,
+//!   set as its video starts, [`hook_messages`]) with either message before its reset, and the
+//!   hook has the window's input lift every key and button it holds and send their ups at once
+//!   (`super::sdl_thread::sdl::modal_loop_started`); SDL's own ups then send nothing. SDL handles
+//!   every message as it would without the hook.
+//! - **An arranged window** ([`is_arranged`]): one Windows snapped to a side or a corner of its
+//!   screen, or stretched to the screen's height, keeps the size Windows gave it, as a maximized
+//!   one does (`super::sdl_thread::sdl::fit_offered`). Windows tells it by `IsWindowArranged`,
+//!   which the window looks up in user32 as it first asks, so the process starts on a Windows
+//!   whose user32 has no such export, where no window counts as arranged.
 
+use std::cell::Cell;
 use std::ffi::c_void;
+use std::io::Write;
+use std::net::{SocketAddr, TcpStream};
+use std::os::windows::process::CommandExt;
+use std::process::Command;
 use std::ptr::{NonNull, null, null_mut};
+use std::sync::OnceLock;
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::time::Duration;
 
 use sdl3_sys::everything::{
-    SDL_GetPointerProperty, SDL_GetWindowFlags, SDL_GetWindowProperties,
-    SDL_PROP_WINDOW_WIN32_HWND_POINTER, SDL_WINDOW_FULLSCREEN, SDL_Window,
+    MSG as SDL_MSG, SDL_GetPointerProperty, SDL_GetWindowFlags, SDL_GetWindowProperties,
+    SDL_PROP_WINDOW_WIN32_HWND_POINTER, SDL_SetWindowsMessageHook, SDL_WINDOW_FULLSCREEN,
+    SDL_Window,
 };
 use windows_sys::Win32::Foundation::{FALSE, HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK, TRUE};
 use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoUninitialize,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::UI::Shell::TaskbarList;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    MSG as WinMsg, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE,
+};
 use windows_sys::core::{BOOL, GUID, HRESULT};
 
 use crate::capture::HostOs;
 
 /// The OS whose names the title gives the release chord's keys: Ctrl+Alt+Win (the module doc).
 pub(super) const HOST_OS: HostOs = HostOs::Windows;
+
+/// Asks the Reims-Go desktop instance that started this VM to show its
+/// close dialog. A failed handoff leaves the SDL dialog available.
+pub(super) fn request_client_close() -> bool {
+    let Some(executable) = std::env::var_os("REIMS_GO_VM_CLOSE_EXE") else {
+        return false;
+    };
+    let Ok(name) = std::env::var("REIMS_GO_VM_CLOSE_NAME") else {
+        return false;
+    };
+    Command::new(executable)
+        .arg(format!("--close-vm={name}"))
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Win32 MSG layout matching winuser.h for SDL_SetWindowsMessageHook.
+#[repr(C)]
+struct Win32Msg {
+    /// Target window handle.
+    _hwnd: HWND,
+    /// Message identifier (WM_*).
+    message: u32,
+    /// WPARAM.
+    w_param: usize,
+    /// LPARAM.
+    l_param: isize,
+    /// Message timestamp (GetMessageTime).
+    _time: u32,
+    /// Cursor position (POINT).
+    _pt: [i32; 2],
+}
+
+/// WM_KEYDOWN.
+const WM_KEYDOWN: u32 = 0x0100;
+/// WM_CHAR.
+const WM_CHAR: u32 = 0x0102;
+/// WM_SYSKEYDOWN.
+const WM_SYSKEYDOWN: u32 = 0x0104;
+/// WM_UNICHAR.
+const WM_UNICHAR: u32 = 0x0109;
+/// WM_IME_CHAR.
+const WM_IME_CHAR: u32 = 0x0286;
+/// UNICODE_NOCHAR.
+const UNICODE_NOCHAR: usize = 0xFFFF;
+/// VK_PROCESSKEY (host IME intercepted key).
+const VK_PROCESSKEY: u16 = 0x00E5;
+/// VK_PACKET (SendInput with KEYEVENTF_UNICODE).
+const VK_PACKET: u16 = 0x00E7;
+
+/// Non-blocking channel carrying UTF-16 code units from the SDL UI thread to the HTTP forwarder.
+static UNICODE_TX: OnceLock<SyncSender<u16>> = OnceLock::new();
+
+thread_local! {
+    /// Whether the most recent WM_KEYDOWN was unmapped (VK_PACKET or VK_PROCESSKEY).
+    static LAST_KEY_UNMAPPED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Parses a loopback http://127.0.0.1:<port><path> endpoint from REIMS_GO_INPUT_URL.
+fn parse_loopback_input_url(raw: &str) -> Option<(SocketAddr, String)> {
+    let rest = raw.trim().strip_prefix("http://127.0.0.1:")?;
+    let (port_str, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/v1/host-text"),
+    };
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 || path.contains(['\r', '\n', ' ']) {
+        return None;
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    Some((addr, path.to_owned()))
+}
+
+/// Initializes the local Unicode text forwarder thread when REIMS_GO_INPUT_URL and
+/// REIMS_GO_INPUT_TOKEN are set. The unified Win32 message hook registered by [`hook_messages`]
+/// dispatches non-keyboard WM_CHAR / WM_UNICHAR / WM_IME_CHAR text to it without colliding with
+/// modal-loop key lifting.
+pub(super) fn install_unicode_input_hook() {
+    let Ok(url) = std::env::var("REIMS_GO_INPUT_URL") else {
+        return;
+    };
+    let Ok(token) = std::env::var("REIMS_GO_INPUT_TOKEN") else {
+        return;
+    };
+    if token.is_empty() || token.contains(['\r', '\n']) {
+        return;
+    }
+    let Some((addr, path)) = parse_loopback_input_url(&url) else {
+        log::warn!(target: "reims_vgpu_window", "ignoring non-loopback REIMS_GO_INPUT_URL");
+        return;
+    };
+    let (tx, rx) = mpsc::sync_channel::<u16>(512);
+    if UNICODE_TX.set(tx).is_err() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("reims-vgpu.ime".into())
+        .spawn(move || forward_unicode_loop(rx, addr, path, token));
+}
+
+/// The handle of SDL's window `window`, or null where SDL names none.
+///
+/// # Safety
+///
+/// On the UI thread, which made `window`, a window SDL has open.
+pub(super) unsafe fn handle_of(window: *mut SDL_Window) -> *mut c_void {
+    // SAFETY: SDL's window, on its thread (the caller's promise); the handle lives while SDL's
+    // window does.
+    unsafe {
+        SDL_GetPointerProperty(
+            SDL_GetWindowProperties(window),
+            SDL_PROP_WINDOW_WIN32_HWND_POINTER,
+            null_mut(),
+        )
+    }
+}
+
+/// Sets SDL's unified hook of the UI thread's window messages, chaining modal-loop key lifting
+/// (`WM_ENTERSIZEMOVE`, `WM_ENTERMENULOOP`) with the optional Unicode/IME input bridge.
+pub(super) fn hook_messages() {
+    // SAFETY: called on SDL's UI thread right after SDL_Init(SDL_INIT_VIDEO).
+    unsafe { SDL_SetWindowsMessageHook(Some(message_hook), null_mut()) };
+}
+
+/// Whether window message `message` starts a modal loop of Windows' over the window: moving or
+/// sizing it (`WM_ENTERSIZEMOVE`), or its system menu (`WM_ENTERMENULOOP`).
+fn starts_modal_loop(message: u32) -> bool {
+    message == WM_ENTERSIZEMOVE || message == WM_ENTERMENULOOP
+}
+
+/// Enqueues a UTF-16 code unit without blocking the Win32 message loop.
+fn enqueue_utf16(unit: u16) {
+    if unit != 0
+        && let Some(tx) = UNICODE_TX.get()
+    {
+        let _ = tx.try_send(unit);
+    }
+}
+
+/// Unified SDL Win32 message hook on the UI thread:
+/// 1. Lifts held guest keys/buttons immediately when a Windows modal loop starts
+///    (`WM_ENTERSIZEMOVE` / `WM_ENTERMENULOOP`), preventing stuck repeating keys.
+/// 2. When `REIMS_GO_INPUT_URL` is configured, forwards non-physical WM_CHAR / WM_UNICHAR /
+///    WM_IME_CHAR text to the local host bridge while leaving physical keyboard events untouched.
+unsafe extern "C" fn message_hook(_userdata: *mut c_void, raw_msg: *mut SDL_MSG) -> bool {
+    // SAFETY: SDL hands a Win32 MSG for the duration of the callback.
+    let Some(win_msg) = (unsafe { raw_msg.cast::<WinMsg>().as_ref() }) else {
+        return true;
+    };
+    if starts_modal_loop(win_msg.message) {
+        super::sdl_thread::sdl::modal_loop_started(win_msg.hwnd);
+        return true;
+    }
+    if UNICODE_TX.get().is_none() {
+        return true;
+    }
+    // SAFETY: same valid Win32 MSG layout.
+    let msg = unsafe { &*raw_msg.cast::<Win32Msg>() };
+    handle_unicode_message(msg)
+}
+
+/// Handles non-physical WM_CHAR / WM_UNICHAR / WM_IME_CHAR text for the local input bridge.
+fn handle_unicode_message(msg: &Win32Msg) -> bool {
+    match msg.message {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = (msg.w_param & 0xFFFF) as u16;
+            LAST_KEY_UNMAPPED.set(vk == VK_PACKET || vk == VK_PROCESSKEY);
+            true
+        }
+        WM_CHAR => {
+            let unit = (msg.w_param & 0xFFFF) as u16;
+            let scan_code = (msg.l_param.cast_unsigned() >> 16) & 0xFF;
+            // Any WM_CHAR carrying a hardware scan code came from TranslateMessage on
+            // a physical WM_KEYDOWN that SDL already forwarded as a USB HID key.
+            // Never compare msg.time against WM_KEYDOWN.time: TranslateMessage stamps
+            // WM_CHAR with the current GetTickCount(), not the keydown's time.
+            let non_physical = scan_code == 0
+                && (LAST_KEY_UNMAPPED.get() || unit >= 0x80 || msg.l_param == 0);
+            if non_physical && (unit >= 0x20 || unit == 0x0D || unit == 0x09) {
+                enqueue_utf16(unit);
+                return false;
+            }
+            true
+        }
+        WM_IME_CHAR => {
+            let unit = (msg.w_param & 0xFFFF) as u16;
+            if unit >= 0x20 || unit == 0x0D || unit == 0x09 {
+                enqueue_utf16(unit);
+                return false;
+            }
+            true
+        }
+        WM_UNICHAR => {
+            if msg.w_param != UNICODE_NOCHAR
+                && let Ok(code) = u32::try_from(msg.w_param)
+                && let Some(ch) = char::from_u32(code)
+                && (ch >= ' ' || ch == '\r' || ch == '\t')
+            {
+                let mut pair = [0u16; 2];
+                for &mut u in ch.encode_utf16(&mut pair) {
+                    enqueue_utf16(u);
+                }
+                return false;
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Decodes UTF-16 code units, coalesces bursts, and POSTs UTF-8 text to the loopback bridge.
+fn forward_unicode_loop(rx: mpsc::Receiver<u16>, addr: SocketAddr, path: String, token: String) {
+    let mut units: Vec<u16> = Vec::with_capacity(64);
+    loop {
+        let first = match rx.recv() {
+            Ok(u) => u,
+            Err(_) => return,
+        };
+        units.clear();
+        units.push(first);
+        if first != 0x0D {
+            while units.len() < 128 {
+                match rx.recv_timeout(Duration::from_millis(35)) {
+                    Ok(u) => {
+                        units.push(u);
+                        if u == 0x0D {
+                            break;
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => break,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        }
+        let text: String = char::decode_utf16(units.iter().copied())
+            .filter_map(Result::ok)
+            .map(|c| if c == '\r' { '\n' } else { c })
+            .collect();
+        if !text.is_empty() {
+            post_loopback_text(addr, &path, &token, &text);
+        }
+    }
+}
+
+/// Sends a minimal HTTP/1.1 POST with UTF-8 text to the local host bridge.
+fn post_loopback_text(addr: SocketAddr, path: &str, token: &str, text: &str) {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
+        return;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        text.len()
+    );
+    let _ = stream.write_all(req.as_bytes());
+    let _ = stream.write_all(text.as_bytes());
+}
 
 /// The GPU the compositor composites SDL's window on: none known on Windows (the module doc).
 ///
@@ -69,6 +356,53 @@ pub(super) const HOST_OS: HostOs = HostOs::Windows;
 /// None of its own: `unsafe` as Linux's, which reads SDL's window.
 pub(super) unsafe fn compositor_device(_window: *mut SDL_Window) -> Option<(u32, u32)> {
     None
+}
+
+/// The window system the windows open through: Windows has one, Win32's, and SDL picks it
+/// (`crate::winsys`).
+pub(super) fn window_system(_sink: Option<&dyn crate::FrameSink>) -> crate::winsys::Choice {
+    crate::winsys::Choice::Sdls
+}
+
+/// `IsWindowArranged`'s signature, as Microsoft documents it in `winuser.h`.
+type IsWindowArranged = unsafe extern "system" fn(HWND) -> BOOL;
+
+/// Whether Windows has SDL's window `window` arranged (the module doc): false where user32 has no
+/// `IsWindowArranged`, or SDL names no window handle.
+///
+/// # Safety
+///
+/// On the UI thread, which made `window`, a window SDL has open.
+pub(super) unsafe fn is_arranged(window: *mut SDL_Window) -> bool {
+    static CALL: OnceLock<Option<IsWindowArranged>> = OnceLock::new();
+    let call = CALL.get_or_init(|| {
+        let user32: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        // SAFETY: a NUL-terminated name; user32 is loaded in a process that made a window.
+        let module = unsafe { GetModuleHandleW(user32.as_ptr()) };
+        if module.is_null() {
+            return None;
+        }
+        // SAFETY: the module just found and a NUL-terminated name.
+        let found = unsafe { GetProcAddress(module, c"IsWindowArranged".as_ptr().cast()) }?;
+        // SAFETY: user32's export of that name has the documented signature.
+        Some(unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, IsWindowArranged>(found)
+        })
+    });
+    let Some(call) = *call else {
+        return false;
+    };
+    // SAFETY: SDL's window, on its thread (the caller's promise); the handle lives while SDL's
+    // window does.
+    let hwnd = unsafe {
+        SDL_GetPointerProperty(
+            SDL_GetWindowProperties(window),
+            SDL_PROP_WINDOW_WIN32_HWND_POINTER,
+            null_mut(),
+        )
+    };
+    // SAFETY: the window's handle, on the thread that made it, or none.
+    !hwnd.is_null() && unsafe { call(hwnd) } != FALSE
 }
 
 /// `ITaskbarList2`'s interface ID, as the Windows SDK's `shobjidl.h` defines it (windows-sys has
@@ -286,5 +620,33 @@ mod tests {
             title.contains("Ctrl+Alt+Win") && !title.contains("Super"),
             "{title}"
         );
+    }
+
+    /// Moving or sizing the window and its system menu start a modal loop (the module doc); the
+    /// loops' ends and other messages start none.
+    #[test]
+    fn moving_sizing_and_the_system_menu_start_modal_loops() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_SYSCOMMAND,
+        };
+        assert!(starts_modal_loop(WM_ENTERSIZEMOVE));
+        assert!(starts_modal_loop(WM_ENTERMENULOOP));
+        for other in [WM_EXITSIZEMOVE, WM_EXITMENULOOP, WM_KEYDOWN, WM_SYSCOMMAND] {
+            assert!(!starts_modal_loop(other), "{other:#x}");
+        }
+    }
+
+    /// The unified message hook lets SDL handle every message, a modal loop's start over a window
+    /// that is none of the library's among them.
+    #[test]
+    fn the_hook_lets_sdl_handle_every_message() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
+        for message in [WM_ENTERSIZEMOVE, WM_ENTERMENULOOP, WM_KEYDOWN] {
+            // SAFETY: MSG is plain data, for which all zeroes is a valid value.
+            let mut msg: WinMsg = unsafe { std::mem::zeroed() };
+            msg.message = message;
+            // SAFETY: a valid MSG, on a thread with no window open.
+            assert!(unsafe { message_hook(null_mut(), (&raw mut msg).cast()) });
+        }
     }
 }

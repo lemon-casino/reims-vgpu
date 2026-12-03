@@ -6,6 +6,11 @@
 //!   `set*Textures:withRange:`, `set*SamplerStates:withRange:` and its form with LOD clamps) is one
 //!   call per entry, in its order; the shorter draw forms are the longest one with one instance and
 //!   bases of 0.
+//! - **A run of vertex draws** (`RenderEncoder::encode_draws`: a vertex buffer's bind, then a
+//!   draw of primitives, for each) is rt's calls in their order under one hold of the encoder, as
+//!   the commands one at a time would make them, each buffer's copy noted as it binds, as a bind
+//!   alone notes it (`super::copied`); where the recorder records, or the encoder ended or has no
+//!   pipeline state set, the commands go one at a time.
 //! - **A pipeline state the encoder sets is kept by its command buffer** until the command buffer
 //!   completes ([`Kept`]), as the compute encoder's are (`super::compute`).
 //! - **Indirect draws** of primitives, indexed primitives and patches are rt's: the GPU reads the
@@ -16,7 +21,21 @@
 //!   of 4 is Metal's refusal (`Refusal::IndirectOffset`, whose basis is Metal's documented rule),
 //!   counted as Metal's; one without the arguments' 16 or 20 bytes after it in the buffer is rt's
 //!   refusal on a rule of its own (`Refusal::IndirectArgumentsPastEnd`), counted
-//!   (`rt-refused-ours`); and a patch index buffer is rt's gap, as the direct patch draw's is.
+//!   (`rt-refused-ours`).
+//! - **Patch draws** (`drawPatches:...`) and **indexed patch draws** (`drawIndexedPatches:...`),
+//!   each direct and indirect, are rt's, through a state whose vertex function is
+//!   post-tessellation, with the encoder's tessellation factor buffer: each patch reads its
+//!   factors at its position, and, through a patch index buffer, takes its `[[patch_id]]` from the
+//!   `uint` at its position there (the position itself without one). An indexed patch draw's
+//!   control point `j` of that patch is the vertex the index at `patch_id * N + j` of its
+//!   control-point index buffer names, `N` the function's control points per patch, each index
+//!   of the state's control-point index type. Metal's refusals, each drawing nothing, counted
+//!   (`rt-refused-metal`): a patch index buffer offset that is not a multiple of 4
+//!   (`Refusal::PatchIndexBufferOffset`), a control-point index buffer offset that is not a
+//!   multiple of the index size (`Refusal::ControlPointIndexBufferOffset`), a patch draw through
+//!   a state whose control-point index type is not `None` (`Refusal::PatchDrawWithIndexType`),
+//!   and an indexed patch draw through one whose type is `None`
+//!   (`Refusal::IndexedPatchDrawWithoutIndexType`).
 //! - **Attribute strides** (`setVertexBufferOffset:attributeStride:atIndex:`,
 //!   `setVertexBuffers:offsets:attributeStrides:withRange:`) bind as the calls without them: only a
 //!   layout of `MTLBufferLayoutStrideDynamic` reads a stride, and rt refuses such a state as it is
@@ -67,22 +86,22 @@
 //!   refusals, each encoding nothing, counted (`rt-refused-metal`): such a mode in a pass without
 //!   a visibility result buffer, at an offset that is not a multiple of 8 or whose 8 bytes run
 //!   past the buffer, or at an offset the encoder took before. rt's gaps, counted
-//!   (`rt-refused-gap`), each encoding nothing: such a mode in a pass whose `visibilityResultType`
-//!   is `Accumulate` (`Gap::Draw` of `AccumulatedVisibilityResults`), and, while a count runs, a
-//!   command that would end the pass's rendering (`Gap::Draw` of `VisibilityResultInterrupt`),
-//!   which rt's docs list.
+//!   (`rt-refused-gap`), each encoding nothing: while a count runs, a command that would end the
+//!   pass's rendering (`Gap::Draw` of `VisibilityResultInterrupt`), which rt's docs list. A pass
+//!   whose `visibilityResultType` is `Accumulate` writes each mode's result as a `Reset` pass does,
+//!   in place of the word at its offset, as Metal on a Radeon Pro 5300M and a UHD Graphics 630
+//!   writes it; Metal on an Apple M3 Max adds a `Counting` result into the word's low 32 bits and
+//!   ORs a `Boolean` one (rt's docs, measured there; docs/accuracy-ledger.md).
 //! - **The alpha test's reference** (`setAlphaTestReferenceValue:`) is rt's, which a state of
 //!   rt's private alpha test reads at its draws. No state of the platform's has that test
 //!   (`super::render_pipeline`'s private state has none), so no draw reads the reference.
-//! - **Unbuilt** ([`Unbuilt::RenderCommand`]), each encoding nothing, counted: indexed patch
-//!   draws, direct and indirect (rt has none, and refuses every state of a control point index
-//!   type), mesh draws, tile dispatches, a resolve texture, and the private settings of other than
-//!   Metal's default rt has none of (a point size, the provoking vertex, primitive restart
-//!   disabled, the viewport transform disabled, vertex amplification, and an attachment marked
-//!   cleared). So is a line width other than 1, which is set nowhere, so the encoder's later lines
-//!   draw 1 pixel wide: rt keeps such a width but refuses each draw of lines under it
-//!   (`Gap::Draw` of `LineWidth`), which would draw them not at all. `tileWidth` and `tileHeight`
-//!   answer 0, counted under
+//! - **Unbuilt** ([`Unbuilt::RenderCommand`]), each encoding nothing, counted: mesh draws, tile
+//!   dispatches, a resolve texture, and the private settings of other than Metal's default rt has
+//!   none of (a point size, the provoking vertex, primitive restart disabled, the viewport
+//!   transform disabled, vertex amplification, and an attachment marked cleared). So is a line
+//!   width other than 1, which is set nowhere, so the encoder's later lines draw 1 pixel wide: rt
+//!   keeps such a width but refuses each draw of lines under it (`Gap::Draw` of `LineWidth`),
+//!   which would draw them not at all. `tileWidth` and `tileHeight` answer 0, counted under
 //!   [`Unbuilt::RenderPass`]: rt's pass has no tiles. A tessellation factor scale other than 1
 //!   is counted under [`Unbuilt::TessellationFactorScale`]: rt has no call of it, and the
 //!   encoder's later patch draws read their factors unscaled.
@@ -109,13 +128,15 @@ use metal2vulkan::metal::{
 };
 use metal2vulkan_runtime as rt;
 
-use crate::core::platform::render::{RenderCmd, RenderEncoder};
+use crate::core::platform::render::{RenderCmd, RenderEncoder, VertexDraw, encode_each};
 use crate::core::platform::types::{MtlScissorRect, MtlViewport};
-use crate::core::platform::{Handle, ObjId};
+use crate::core::platform::{Encoded, Handle, ObjId};
 use crate::core::raise::{OnFault, RaiseResult};
 use crate::core::sync::ReentrantMutex;
 
-use super::blit::{Stop, report};
+use super::blit::Stop;
+#[cfg(not(test))]
+use super::blit::report;
 use super::command::{Kept, OpenMark};
 use super::compute::{declared, resource_usage, slots, small};
 use super::copied::Used;
@@ -123,8 +144,10 @@ use super::diag::{self, Bound, Point, Target, Use};
 use super::fault::{EncoderKind, EncoderNames, Naming};
 use super::render_pipeline::{Formats, Raster, RtRenderPipeline};
 use super::texture::RtTexture;
-use super::unbuilt::{Unbuilt, naming_functions, refuse};
+use super::unbuilt::{Named, Unbuilt, naming_functions, refuse};
 use super::{RtBuffer, RtObj, RtPlatform};
+#[cfg(test)]
+use tests::report;
 
 /// A count, a base or an index past rt's 32 bits.
 const WIDE: Stop = Stop::Metal("a count, a base or an index past 32 bits");
@@ -136,6 +159,7 @@ pub struct RtRenderEncoder {
     /// it again on the thread that holds it, with no atomic operation. A command another thread
     /// sends meanwhile waits for the run to end.
     open: ReentrantMutex<RefCell<Open>>,
+    device: rt::Device,
     /// Its command buffer's mark of it open, until it ends.
     mark: OpenMark,
     /// What its command buffer keeps until it completes.
@@ -178,6 +202,7 @@ impl RtRenderEncoder {
     /// naming its operands where `operands` (`super::fault`'s `Operands`).
     pub fn new(
         encoder: rt::RenderCommandEncoder,
+        device: rt::Device,
         mark: OpenMark,
         kept: Kept,
         targets: Vec<Target>,
@@ -195,6 +220,7 @@ impl RtRenderEncoder {
                 seen: Seen::default(),
                 naming: Naming::new(kept.encoded(), names),
             })),
+            device,
             mark,
             kept,
             targets,
@@ -250,6 +276,40 @@ impl RtRenderEncoder {
         }
     }
 
+    /// Records a draw gap's details and returns the functions to name when reporting the refusal.
+    #[cold]
+    fn refusal_functions(
+        &self,
+        seen: &Seen,
+        sel: &'static str,
+        stopped: &Stop,
+        draw: bool,
+        primitive: Option<u64>,
+        viewports: Option<Viewports<'_>>,
+    ) -> Named {
+        let functions = match (stopped, &seen.state) {
+            (Stop::Rt(_) | Stop::Unbuilt(_), Some(state)) if draw => state.functions(),
+            _ => Vec::new(),
+        };
+        if let Stop::Rt(error @ rt::Error::Unsupported(rt::Gap::Draw { kind })) = stopped {
+            let what = DrawDetail {
+                primitive,
+                raster: seen.state.as_ref().map(|state| state.raster()),
+                formats: (*kind == rt::DrawKind::AttachmentFormats).then(|| self.formats(seen)),
+                viewports,
+            };
+            naming_functions(functions.clone(), || {
+                super::unbuilt::refusal_detail(sel, error, Some(&what));
+            });
+            match kind {
+                rt::DrawKind::AttachmentRead => self.attachment_read(seen),
+                rt::DrawKind::FetchedAttachment => self.fetched_attachment(seen),
+                _ => {}
+            }
+        }
+        functions
+    }
+
     /// Encodes `cmd` but `endEncoding`, which the caller ends.
     fn command(&self, open: &mut Open, cmd: RenderCmd<'_, RtPlatform>) -> Result<(), Stop> {
         let Open {
@@ -268,8 +328,7 @@ impl RtRenderEncoder {
                 vertex_count,
             } => {
                 set(*pipeline)?;
-                let (start, count) = (small(vertex_start)?, small(vertex_count)?);
-                e.draw_primitives(primitive(primitive_type)?, start, count, 1, 0)?;
+                draw_primitives(e, primitive_type, vertex_start, vertex_count)?;
             }
             RenderCmd::DrawPrimitivesInstances {
                 primitive_type,
@@ -392,9 +451,52 @@ impl RtRenderEncoder {
                 let (arguments, offset) = (indirect_buffer.rt(), indirect_buffer_offset);
                 e.draw_patches_indirect(points, patch_indices, arguments, offset)?;
             }
-            RenderCmd::DrawIndexedPatchesIndirect { .. }
-            | RenderCmd::DrawIndexedPatches { .. }
-            | RenderCmd::DrawMeshThreadgroups { .. }
+            RenderCmd::DrawIndexedPatches {
+                number_of_patch_control_points,
+                patch_start,
+                patch_count,
+                patch_index_buffer,
+                patch_index_buffer_offset,
+                control_point_index_buffer,
+                control_point_index_buffer_offset,
+                instance_count,
+                base_instance,
+            } => {
+                set(*pipeline)?;
+                let points = small(number_of_patch_control_points)?;
+                let (start, count) = (small(patch_start)?, small(patch_count)?);
+                let indices = rt::PatchIndexBuffers {
+                    patches: patch_index_buffer.map(|b| (b.rt(), patch_index_buffer_offset)),
+                    control_points: (
+                        control_point_index_buffer.rt(),
+                        control_point_index_buffer_offset,
+                    ),
+                };
+                let (instances, base) = (small(instance_count)?, small(base_instance)?);
+                e.draw_indexed_patches(points, start, count, indices, instances, base)?;
+            }
+            RenderCmd::DrawIndexedPatchesIndirect {
+                number_of_patch_control_points,
+                patch_index_buffer,
+                patch_index_buffer_offset,
+                control_point_index_buffer,
+                control_point_index_buffer_offset,
+                indirect_buffer,
+                indirect_buffer_offset,
+            } => {
+                set(*pipeline)?;
+                let points = small(number_of_patch_control_points)?;
+                let indices = rt::PatchIndexBuffers {
+                    patches: patch_index_buffer.map(|b| (b.rt(), patch_index_buffer_offset)),
+                    control_points: (
+                        control_point_index_buffer.rt(),
+                        control_point_index_buffer_offset,
+                    ),
+                };
+                let (arguments, offset) = (indirect_buffer.rt(), indirect_buffer_offset);
+                e.draw_indexed_patches_indirect(points, indices, arguments, offset)?;
+            }
+            RenderCmd::DrawMeshThreadgroups { .. }
             | RenderCmd::DrawMeshThreadgroupsIndirect { .. }
             | RenderCmd::DrawMeshThreads { .. }
             | RenderCmd::DispatchThreadsPerTile { .. }
@@ -686,6 +788,55 @@ fn set(pipeline: Option<ObjId>) -> Result<(), Stop> {
         Some(_) => Ok(()),
         None => Err(Stop::Metal("a draw with no pipeline state set")),
     }
+}
+
+/// `drawPrimitives:vertexStart:vertexCount:` into rt's open `encoder`: rt's longest draw form
+/// with one instance and a base instance of 0. A start or count past rt's 32 bits and a primitive
+/// type Metal has none of stop it; whether a pipeline state is set is the caller's to check
+/// ([`set`]).
+fn draw_primitives(
+    encoder: &mut rt::RenderCommandEncoder,
+    primitive_type: u64,
+    vertex_start: u64,
+    vertex_count: u64,
+) -> Result<(), Stop> {
+    let (start, count) = (small(vertex_start)?, small(vertex_count)?);
+    encoder.draw_primitives(primitive(primitive_type)?, start, count, 1, 0)?;
+    Ok(())
+}
+
+/// Probes a run without changing the encoder or reporting refusals.
+fn indirect_run<'a>(
+    draws: &[VertexDraw<'a, RtPlatform>],
+    items: &mut [rt::VertexOffsetDraw; 32],
+) -> Option<(&'a RtObj<RtBuffer>, u32, PrimitiveType, usize)> {
+    let first = draws.first()?;
+    let buffer = first.buffer?;
+    let slot = small(first.index).ok()?;
+    let topology = primitive(first.primitive_type).ok()?;
+    let mut count = 0;
+    for (draw, item) in draws.iter().zip(items) {
+        if draw.buffer.map(Handle::id) != Some(buffer.id())
+            || draw.index != first.index
+            || draw.primitive_type != first.primitive_type
+        {
+            break;
+        }
+        let (Ok(vertex_start), Ok(vertex_count)) =
+            (small(draw.vertex_start), small(draw.vertex_count))
+        else {
+            break;
+        };
+        *item = rt::VertexOffsetDraw {
+            offset: draw.offset,
+            vertex_start,
+            vertex_count,
+            instance_count: 1,
+            base_instance: 0,
+        };
+        count += 1;
+    }
+    Some((buffer, slot, topology, count))
 }
 
 /// `Ok` where a setting rt has none of is at Metal's default (`at_default`); unbuilt otherwise.
@@ -1085,11 +1236,234 @@ fn note_names(names: &mut EncoderNames, cmd: &RenderCmd<'_, RtPlatform>) {
     }
 }
 
+impl RtObj<RtRenderEncoder> {
+    /// `draws` under one hold of the encoder, each draw's bind and draw rt's call in order, as
+    /// the commands one at a time would make them ([`RenderEncoder::encode_draws`]): each bound
+    /// buffer named for the command buffers in flight (`super::fault`), and the copy each lies
+    /// over noted as it binds, a use that can write it, as a `setVertexBuffer:offset:atIndex:`
+    /// notes it ([`note_copies`]). A refused bind or draw is reported once, as alone, and the
+    /// draws after it go one at a time. Answers recorded where rt recorded every bind and draw,
+    /// and refused where it refused any, as the commands one at a time answer. `None`, taking
+    /// none of them, where the recorder records (its tool path, off by default, records each call
+    /// as sent alone), or the encoder ended, has no pipeline state set or its names joined the
+    /// list: the caller then sends them one at a time ([`encode_each`]).
+    fn batch_draws(
+        &self,
+        on: OnFault,
+        draws: &[VertexDraw<'_, RtPlatform>],
+    ) -> Option<RaiseResult<Encoded>> {
+        if draws.is_empty() {
+            return Some(Ok(Encoded::RECORDED));
+        }
+        if crate::recorder::on() {
+            return None;
+        }
+        let used = self.kept.copies();
+        let mut items = [rt::VertexOffsetDraw {
+            offset: 0,
+            vertex_start: 0,
+            vertex_count: 0,
+            instance_count: 1,
+            base_instance: 0,
+        }; 32];
+        let mut i = 0;
+        let mut p0_until = 0;
+        let mut p0_init = false;
+        let mut pending_draw = false;
+        let mut refused = false;
+        while i < draws.len() {
+            let held = self.open.lock();
+            let mut open = held.borrow_mut();
+            let Open {
+                rt,
+                pipeline,
+                seen,
+                naming,
+            } = &mut *open;
+            let (Some(encoder), Some(_), Some(names)) = (rt, pipeline, naming.names()) else {
+                drop(open);
+                drop(held);
+                if i == 0 && !pending_draw {
+                    return None;
+                }
+                if pending_draw {
+                    match self.encode(on, draws[i].primitives()) {
+                        Ok(r) => {
+                            if r == Encoded::REFUSED {
+                                refused = true;
+                            }
+                        }
+                        Err(raise) => return Some(Err(raise)),
+                    }
+                    i += 1;
+                }
+                return Some(encode_each(self, on, &draws[i..]).map(|r| {
+                    if refused || r == Encoded::REFUSED {
+                        Encoded::REFUSED
+                    } else {
+                        Encoded::RECORDED
+                    }
+                }));
+            };
+            if !p0_init {
+                let mdi = self.device.draw_indirect_limit() > 0 && names.operands.is_none();
+                p0_until = if mdi { 0 } else { draws.len() };
+                p0_init = true;
+            }
+            let (bind, stop) = if pending_draw {
+                pending_draw = false;
+                let draw = &draws[i];
+                if let Err(stop) = draw_primitives(
+                    encoder,
+                    draw.primitive_type,
+                    draw.vertex_start,
+                    draw.vertex_count,
+                ) {
+                    (false, stop)
+                } else {
+                    i += 1;
+                    continue;
+                }
+            } else {
+                let mut last = None;
+                let mut buffer = None;
+                loop {
+                    if i == draws.len() {
+                        return Some(Ok(if refused {
+                            Encoded::REFUSED
+                        } else {
+                            Encoded::RECORDED
+                        }));
+                    }
+                    if i >= p0_until
+                        && draws.len() - i >= 9
+                        && let Some((bound, slot, topology, count)) =
+                            indirect_run(&draws[i..], &mut items)
+                        && count != 0
+                    {
+                        p0_until = i + count;
+                        used.buffer(bound);
+                        let result = encoder.draw_primitives_batch(
+                            topology,
+                            slot,
+                            bound.rt(),
+                            &items[..count],
+                        );
+                        let named = match &result {
+                            Ok(done) => *done,
+                            Err(
+                                rt::BatchStop::Bind { index, .. }
+                                | rt::BatchStop::Draw { index, .. },
+                            ) => index + 1,
+                            Err(rt::BatchStop::Device { completed, .. }) => *completed,
+                        };
+                        for _ in 0..named {
+                            names.bound_buffers.add_named(bound.named());
+                        }
+                        match result {
+                            Ok(0) => {}
+                            Ok(1) => {
+                                i += 1;
+                                continue;
+                            }
+                            Ok(done) => {
+                                i += done;
+                                p0_until = i;
+                                continue;
+                            }
+                            Err(rt::BatchStop::Bind { index, error }) => {
+                                i += index;
+                                break (true, Stop::Rt(error));
+                            }
+                            Err(rt::BatchStop::Draw { index, error }) => {
+                                i += index;
+                                break (false, Stop::Rt(error));
+                            }
+                            Err(rt::BatchStop::Device { error, .. }) => {
+                                break (false, Stop::Rt(error));
+                            }
+                        }
+                    }
+                    let draw = &draws[i];
+                    if let Some(bound) = draw.buffer {
+                        names.bound_buffers.add_named(bound.named());
+                    }
+                    let key = draw.buffer.map(Handle::id);
+                    if key != last {
+                        last = key;
+                        buffer = draw.buffer.map(|b| b.rt());
+                        draw.buffer.iter().for_each(|b| used.buffer(b));
+                    }
+                    let bound = small(draw.index).and_then(|index| {
+                        encoder
+                            .set_vertex_buffer(buffer, draw.offset, index)
+                            .map_err(Stop::from)
+                    });
+                    if let Err(stop) = bound {
+                        break (true, stop);
+                    }
+                    if let Err(stop) = draw_primitives(
+                        encoder,
+                        draw.primitive_type,
+                        draw.vertex_start,
+                        draw.vertex_count,
+                    ) {
+                        break (false, stop);
+                    }
+                    i += 1;
+                }
+            };
+            let draw = &draws[i];
+            if let Stop::Rt(rt::Error::Vulkan { call, result }) = &stop
+                && *result == ash::vk::Result::ERROR_DEVICE_LOST
+            {
+                let loss = rt::DeviceLoss {
+                    call,
+                    result: *result,
+                    fault: None,
+                };
+                drop(open);
+                drop(held);
+                self.device.report_loss(loss);
+                return Some(Ok(Encoded::REFUSED));
+            }
+            refused = true;
+            // A refused bind leaves the prior binding in place for this item's draw.
+            let sel = if bind {
+                draw.vertex_buffer()
+            } else {
+                draw.primitives()
+            }
+            .selector();
+            let functions = if bind {
+                Vec::new()
+            } else {
+                self.refusal_functions(seen, sel, &stop, true, Some(draw.primitive_type), None)
+            };
+            drop(open);
+            drop(held);
+            naming_functions(functions, || report(sel, Some(stop)));
+            if bind {
+                pending_draw = true;
+            } else {
+                i += 1;
+            }
+        }
+        Some(Ok(if refused {
+            Encoded::REFUSED
+        } else {
+            Encoded::RECORDED
+        }))
+    }
+}
+
 impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
-    /// rt's command (the module's docs); `endEncoding` ends rt's encoder.
-    fn encode(&self, on: OnFault, cmd: RenderCmd<'_, RtPlatform>) -> RaiseResult<()> {
+    /// rt's command (the module's docs); `endEncoding` ends rt's encoder. A command after it is
+    /// Metal's refusal, counted. Answers whether rt recorded it: refused where it stopped, at
+    /// Metal's refusal, an unbuilt piece or rt's own, each counted ([`report`]).
+    fn encode(&self, on: OnFault, cmd: RenderCmd<'_, RtPlatform>) -> RaiseResult<Encoded> {
         let recorded_call = crate::recorder::rec_call!(@cmd self, cmd);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
+        let recorded_answer = crate::recorder::run(|| -> RaiseResult<Encoded> {
             let _ = on;
             let sel = cmd.selector();
             let ending = matches!(cmd, RenderCmd::EndEncoding);
@@ -1104,30 +1478,9 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
                 note_names(names, &cmd);
             }
             let stopped = self.command(&mut open, cmd).err();
-            let functions = match (&stopped, &open.seen.state) {
-                (Some(Stop::Rt(_) | Stop::Unbuilt(_)), Some(state)) if draw => state.functions(),
-                _ => Vec::new(),
-            };
-            if let Some(Stop::Rt(error @ rt::Error::Unsupported(rt::Gap::Draw { kind }))) = &stopped
-            {
-                let raster = open.seen.state.as_ref().map(|state| state.raster());
-                let formats =
-                    (*kind == rt::DrawKind::AttachmentFormats).then(|| self.formats(&open.seen));
-                let what = DrawDetail {
-                    primitive,
-                    raster,
-                    formats,
-                    viewports,
-                };
-                naming_functions(functions.clone(), || {
-                    super::unbuilt::refusal_detail(sel, error, Some(&what));
-                });
-                match kind {
-                    rt::DrawKind::AttachmentRead => self.attachment_read(&open.seen),
-                    rt::DrawKind::FetchedAttachment => self.fetched_attachment(&open.seen),
-                    _ => {}
-                }
-            }
+            let functions = stopped.as_ref().map_or_else(Vec::new, |stop| {
+                self.refusal_functions(&open.seen, sel, stop, draw, primitive, viewports)
+            });
             let icb_gap = |error: &rt::Error| {
                 matches!(
                     error,
@@ -1146,11 +1499,29 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
             }
             drop(open);
             drop(held);
+            let encoded = match stopped {
+                None => Encoded::RECORDED,
+                Some(_) => Encoded::REFUSED,
+            };
             naming_functions(functions, || report(sel, stopped));
-            Ok(())
+            Ok(encoded)
         });
         crate::recorder::rec_done!(recorded_call, recorded_answer);
         recorded_answer
+    }
+
+    /// `batch_draws`'s, under one hold of the encoder, where it takes them; else one at a time
+    /// ([`encode_each`]). Answers recorded where rt recorded every command, refused where it
+    /// refused any.
+    fn encode_draws(
+        &self,
+        on: OnFault,
+        draws: &[VertexDraw<'_, RtPlatform>],
+    ) -> RaiseResult<Encoded> {
+        match self.batch_draws(on, draws) {
+            Some(answer) => answer,
+            None => encode_each(self, on, draws),
+        }
     }
 
     /// Holds the encoder for `run` ([`RtRenderEncoder`]'s `open`): the commands `run` sends take
@@ -1190,7 +1561,8 @@ mod tests {
     use crate::core::platform::values::IcbDesc;
     use crate::core::platform::values::{
         AttributeDesc, BufferLayoutDesc, ColorAttachmentDesc, ColorAttachmentSet,
-        FullRenderPipelineDesc, HeapDesc, OptionSet, PassSet, TextureDesc, VertexDesc,
+        FullRenderPipelineDesc, HeapDesc, OptionSet, PassSet, TessellationDesc, TextureDesc,
+        VertexDesc,
     };
     use crate::rt_platform::unbuilt::RtRefusal;
     use crate::rt_platform::{
@@ -1208,6 +1580,13 @@ mod tests {
     /// patch's three `float2` control points from buffer 0 at `3 * patch_id` and colours it
     /// opaque blue.
     const TESS: &[u8] = include_bytes!("../../../../tests/shaders/render_tess.metallib");
+
+    /// Post-tessellation vertex functions of triangle patches that bend the edge from control
+    /// point 0 to 1 by a bump, none at a tessellation factor of 1, among them
+    /// `render_tess_bump_cp`, which reads the patch's three `float2` control points through
+    /// `[[stage_in]]` (attribute 0); and a fragment function, `render_tess_facing`, that colours a
+    /// triangle facing front opaque blue and one facing back opaque red.
+    const BUMP: &[u8] = include_bytes!("../../../../tests/shaders/render_tess_bump.metallib");
 
     /// A fragment function that reaches a texture beyond its slots: it writes `(1, 0, 1, 1)` to
     /// texel `(0, 0)` of the texture whose resource ID the argument buffer at fragment buffer 0
@@ -1230,10 +1609,38 @@ mod tests {
     /// `MTLPrimitiveTypeTriangle`.
     const TRIANGLE: u64 = 3;
 
+    thread_local! {
+        static DRAW_REFUSALS: RefCell<Option<Vec<(&'static str, String)>>> =
+            const { RefCell::new(None) };
+    }
+
+    pub(super) fn report(sel: &'static str, stop: Option<Stop>) {
+        DRAW_REFUSALS.with_borrow_mut(|seen| {
+            if let (Some(seen), Some(stop)) = (seen, &stop) {
+                let why = match stop {
+                    Stop::Metal(why) => (*why).to_owned(),
+                    Stop::Rt(error) => error.to_string(),
+                    Stop::Unbuilt(_) | Stop::Counted => unreachable!("only draw and bind refusals"),
+                };
+                seen.push((sel, why));
+            }
+        });
+        super::super::blit::report(sel, stop);
+    }
+
     fn counted(code: &str) -> u64 {
         (crate::answer::degradation_counts().into_iter())
             .find(|(c, _)| c == code)
             .map_or(0, |(_, n)| n)
+    }
+
+    /// Every refusal rt counted so far, under any `rt-refused-` or `rt-unbuilt-` code: what a
+    /// command rt stopped counts (`blit::report`).
+    fn refusals() -> u64 {
+        (crate::answer::degradation_counts().into_iter())
+            .filter(|(c, _)| c.starts_with("rt-refused-") || c.starts_with("rt-unbuilt-"))
+            .map(|(_, n)| n)
+            .sum()
     }
 
     /// A refused draw's detail names its primitive type and the rasterization fields of the
@@ -1391,16 +1798,27 @@ mod tests {
     /// A pass of `texture` as colour attachment 0, of `load_action` (cleared to opaque red) and a
     /// `Store` store.
     fn pass(texture: &RtObj<RtTexture>, load_action: u64) -> RtObj<PassFields> {
+        let red = ClearColor {
+            red: 1.0,
+            alpha: 1.0,
+            ..ClearColor::default()
+        };
+        pass_cleared(texture, load_action, red)
+    }
+
+    /// A pass of `texture` as colour attachment 0, of `load_action` (cleared to `clear`) and a
+    /// `Store` store.
+    fn pass_cleared(
+        texture: &RtObj<RtTexture>,
+        load_action: u64,
+        clear: ClearColor,
+    ) -> RtObj<PassFields> {
         let pass = RtObj::new(PassFields::default());
         let set = ColorAttachmentSet {
             texture: Some(Some(texture)),
             load_action: Some(load_action),
             store_action: Some(1),
-            clear_color: Some(ClearColor {
-                red: 1.0,
-                alpha: 1.0,
-                ..ClearColor::default()
-            }),
+            clear_color: Some(clear),
             ..ColorAttachmentSet::default()
         };
         let set = pass.set_color_attachment(OnFault::Return, 0, &set);
@@ -1419,9 +1837,12 @@ mod tests {
         let encoder = made.render_encoder(on, pass).expect("never a raise");
         let encoder = encoder.expect("a render encoder");
         for cmd in cmds {
-            assert_eq!(encoder.encode(on, cmd), Ok(()));
+            assert_eq!(encoder.encode(on, cmd).map(Encoded::go_on), Ok(()));
         }
-        assert_eq!(encoder.encode(on, RenderCmd::EndEncoding), Ok(()));
+        assert_eq!(
+            encoder.encode(on, RenderCmd::EndEncoding),
+            Ok(Encoded::RECORDED)
+        );
         assert_eq!(made.commit(on), Ok(()));
         assert_eq!(made.wait_until_completed(on), Ok(()));
         made.status()
@@ -1515,6 +1936,696 @@ mod tests {
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
 
+    /// Each draw, including the draw after a refused bind, uses the binding it would see
+    /// alone. The visibility result counts the draws even when a later one covers their pixels.
+    #[test]
+    fn draw_batches_match_individual_commands_on_vulkan() -> Result<(), &'static str> {
+        check_draw_batch(DrawBatchCase::Existing)
+    }
+
+    /// A bind of no buffer between two binds of one: the draw after it is refused, counted once
+    /// as rt's own refusal, and the next bind and draw go on, as the commands one at a time do.
+    #[test]
+    fn draw_batches_clear_and_rebind_a_vertex_buffer_on_vulkan() -> Result<(), &'static str> {
+        check_draw_batch(DrawBatchCase::Unbind)
+    }
+
+    /// A draw rt refuses as its gap (a line of width 2) is reported once, and the draws after it
+    /// go on: as the commands one at a time do.
+    #[test]
+    fn draw_batches_report_a_gap_and_continue_on_vulkan() -> Result<(), &'static str> {
+        check_draw_batch(DrawBatchCase::Gap)
+    }
+
+    /// Each draw's bound buffer is named for the command buffers in flight, once a bind, as the
+    /// commands one at a time name them.
+    #[test]
+    fn draw_batches_record_bound_buffer_names_on_vulkan() -> Result<(), &'static str> {
+        check_draw_batch(DrawBatchCase::Names)
+    }
+
+    /// What [`check_draw_batch`] checks of a batch against the same draws one at a time.
+    #[derive(PartialEq, Eq)]
+    enum DrawBatchCase {
+        /// Draws over the buffers bound before, refused binds and draws among them, with and
+        /// without a pipeline state, in an encoder open and ended.
+        Existing,
+        /// A bind of no buffer between two of one.
+        Unbind,
+        /// A draw rt refuses as its gap between two it draws.
+        Gap,
+        /// The names of the buffers the draws bind.
+        Names,
+    }
+
+    /// On the GPU the test holds: `case`'s draws into a 4x4 target, encoded as a batch and one
+    /// at a time, leave the same pixels, visibility result, refusal counts and bound buffers'
+    /// names, which are the ones `case` expects.
+    fn check_draw_batch(case: DrawBatchCase) -> Result<(), &'static str> {
+        use crate::core::platform::command::WorkNames;
+        use crate::rt_platform::fault::{Ids, Operands, name_buffer};
+        use std::sync::Arc;
+
+        let platform = RtPlatform::new();
+        let device = platform.system_default_device().ok_or("no Vulkan device")?;
+        let queue = device.new_command_queue().ok_or("no command queue")?;
+        let state = vdesc_state(&device, &function(&device, COLOR, "render_color"));
+        let (red, green, cyan, blue) = (
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 255, 255, 255],
+            [0, 0, 255, 255],
+        );
+        let a = shared(&device, &vertices(&[green, cyan]));
+        let b = shared(&device, &vertices(&[blue]));
+        name_buffer(&a, 7);
+        let results = shared(&device, &[0; 8]);
+        let on = OnFault::Return;
+        let Ok(Some(target)) = device.new_texture(
+            on,
+            &platform.texture_descriptor(&TextureDesc {
+                width: 4,
+                height: 4,
+                usage: 5,
+                ..TextureDesc::default()
+            }),
+        ) else {
+            return Err("no render target");
+        };
+        let pass = pass(&target, 2);
+        pass.set_pass(&PassSet {
+            visibility_result_buffer: Some(Some(&results)),
+            ..PassSet::default()
+        });
+        let draw_a = VertexDraw {
+            buffer: Some(&a),
+            offset: 0,
+            index: 0,
+            primitive_type: TRIANGLE,
+            vertex_start: 0,
+            vertex_count: 3,
+        };
+        let next_a = VertexDraw {
+            offset: 36,
+            ..draw_a
+        };
+        let draw_b = VertexDraw {
+            buffer: Some(&b),
+            ..draw_a
+        };
+        let bad_bind = VertexDraw {
+            index: 31,
+            ..draw_b
+        };
+        let bad_draw = VertexDraw {
+            primitive_type: u64::MAX,
+            ..draw_b
+        };
+        let codes = [RtRefusal::Refused, RtRefusal::Ours, RtRefusal::Gap].map(RtRefusal::code);
+        let render = |draws: &[VertexDraw<'_, RtPlatform>],
+                      batch,
+                      operands: bool,
+                      no_pipeline: bool,
+                      ended| {
+            let Ok(Some(cb)) = queue.command_buffer(on) else {
+                return Err("no command buffer");
+            };
+            if !operands {
+                cb.names_work(&Arc::new(WorkNames::new(1)));
+            }
+            let Ok(Some(encoder)) = cb.render_encoder(on, &pass) else {
+                return Err("no render encoder");
+            };
+            if !no_pipeline {
+                assert_eq!(
+                    encoder.encode(
+                        on,
+                        RenderCmd::SetRenderPipelineState {
+                            pipeline_state: Some(&state),
+                        },
+                    ),
+                    Ok(Encoded::RECORDED)
+                );
+            }
+            assert_eq!(
+                encoder.encode(
+                    on,
+                    RenderCmd::SetVisibilityResultMode { mode: 2, offset: 0 }
+                ),
+                Ok(Encoded::RECORDED)
+            );
+            if case == DrawBatchCase::Gap {
+                // Triangles still draw; the line in the middle hits rt's DrawKind::LineWidth.
+                encoder
+                    .open
+                    .lock()
+                    .borrow_mut()
+                    .rt
+                    .as_mut()
+                    .ok_or("no rt encoder")?
+                    .set_line_width(2.0);
+            }
+            if ended {
+                assert_eq!(
+                    encoder.encode(on, RenderCmd::EndEncoding),
+                    Ok(Encoded::RECORDED)
+                );
+            }
+            let before = codes.map(counted);
+            let before_mdi = device.rt().counters().metrics();
+            let answer = if batch {
+                encoder.encode_draws(on, draws)
+            } else {
+                encode_each(&encoder, on, draws)
+            };
+            let answer = answer.map_err(|_| "the draws raised")?;
+            let refused = std::array::from_fn(|i| counted(codes[i]) - before[i]);
+            let names = encoder.open.lock().borrow_mut().naming.names().cloned();
+            if let Some(names) = &names {
+                assert_eq!(names.operands, operands.then(Operands::default));
+            }
+            if !ended {
+                assert_eq!(
+                    encoder.encode(on, RenderCmd::EndEncoding),
+                    Ok(Encoded::RECORDED)
+                );
+            }
+            assert_eq!(cb.commit(on), Ok(()));
+            assert_eq!(cb.wait_until_completed(on), Ok(()));
+            assert_eq!(cb.status(), CommandBufferStatus::COMPLETED);
+            let after_mdi = device.rt().counters().metrics();
+            assert_eq!(after_mdi.multi_draw_calls, before_mdi.multi_draw_calls);
+            let mut pixels = [0; 64];
+            target.read_pixels(&mut pixels, 16);
+            // SAFETY: the Shared result buffer is mapped for eight bytes and the GPU has finished.
+            let samples =
+                u64::from_le_bytes(unsafe { results.contents().as_ptr::<[u8; 8]>().read() });
+            Ok((
+                pixels,
+                samples,
+                refused,
+                names.map(|names| names.bound_buffers),
+                answer,
+            ))
+        };
+
+        if case != DrawBatchCase::Existing {
+            let (draws, colour, samples, refused) = match case {
+                DrawBatchCase::Unbind => (
+                    vec![
+                        draw_a,
+                        VertexDraw {
+                            buffer: None,
+                            ..draw_a
+                        },
+                        next_a,
+                    ],
+                    cyan,
+                    32,
+                    [0, 1, 0],
+                ),
+                DrawBatchCase::Gap => (
+                    vec![
+                        draw_a,
+                        VertexDraw {
+                            primitive_type: 1,
+                            vertex_count: 2,
+                            ..draw_b
+                        },
+                        next_a,
+                    ],
+                    cyan,
+                    32,
+                    [0, 0, 1],
+                ),
+                DrawBatchCase::Names => (vec![draw_a, next_a, draw_b, draw_b], blue, 64, [0, 0, 0]),
+                DrawBatchCase::Existing => unreachable!("handled by the cases below"),
+            };
+            let batch = render(&draws, true, true, false, false)?;
+            assert_eq!(batch, render(&draws, false, true, false, false)?);
+            let mut bound = Ids::default();
+            bound.add(7);
+            match case {
+                DrawBatchCase::Gap => bound.add(0),
+                DrawBatchCase::Names => {
+                    bound.add(0);
+                    bound.add(0);
+                }
+                _ => {}
+            }
+            // The run answers refused where rt refused a bind or a draw of it.
+            let answer = match refused {
+                [0, 0, 0] => Encoded::RECORDED,
+                _ => Encoded::REFUSED,
+            };
+            assert_eq!(
+                batch,
+                (
+                    std::array::from_fn(|i| colour[i % 4]),
+                    samples,
+                    refused,
+                    Some(bound),
+                    answer
+                )
+            );
+            return Ok(());
+        }
+
+        for (draws, operands, no_pipeline, ended, colour, samples, refusals) in [
+            (&[][..], false, false, false, red, 0, 0),
+            (&[draw_a, next_a][..], false, false, false, cyan, 32, 0),
+            (
+                &[draw_a, next_a, draw_b][..],
+                false,
+                false,
+                false,
+                blue,
+                48,
+                0,
+            ),
+            (
+                &[draw_a, next_a, draw_b][..],
+                true,
+                false,
+                false,
+                blue,
+                48,
+                0,
+            ),
+            (&[draw_a, bad_bind][..], false, false, false, green, 32, 1),
+            (
+                &[draw_a, bad_bind, next_a][..],
+                false,
+                false,
+                false,
+                cyan,
+                48,
+                1,
+            ),
+            (
+                &[draw_a, bad_draw, bad_bind][..],
+                false,
+                false,
+                false,
+                blue,
+                32,
+                2,
+            ),
+            (&[draw_a, draw_b][..], false, true, false, red, 0, 2),
+            (&[draw_a, draw_b][..], false, false, true, red, 0, 4),
+            (&[][..], false, false, true, red, 0, 0),
+        ] {
+            let batch = render(draws, true, operands, no_pipeline, ended)?;
+            assert_eq!(batch, render(draws, false, operands, no_pipeline, ended)?);
+            // The run answers refused where rt refused a bind or a draw of it.
+            let answer = match refusals {
+                0 => Encoded::RECORDED,
+                _ => Encoded::REFUSED,
+            };
+            assert_eq!(
+                (batch.0, batch.1, batch.2[0], batch.4),
+                (
+                    std::array::from_fn(|i| colour[i % 4]),
+                    samples,
+                    refusals,
+                    answer
+                )
+            );
+        }
+        Ok(())
+    }
+
+    /// On the GPU the test holds: a batch whose vertex buffer lies over a copy of host pages
+    /// (`super::super::copied`) is taken as a batch, not one at a time, and its draw reads the
+    /// bytes the CPU wrote into the pages before the commit, which the commit copied in.
+    #[test]
+    fn indirect_draw_batches_match_pixels_refusals_and_binding_on_vulkan()
+    -> Result<(), &'static str> {
+        use crate::core::platform::command::WorkNames;
+        use std::sync::Arc;
+
+        let platform = RtPlatform::new();
+        let device = crate::rt_platform::device::with_multi_draw_indirect(true, || {
+            platform.system_default_device()
+        })
+        .ok_or("no Vulkan device")?;
+        let queue = device.new_command_queue().ok_or("no command queue")?;
+        let counters = device.rt().counters();
+        let vbuf = include_bytes!("../../../../tests/shaders/render_vbuf.metallib");
+        let flat = include_bytes!("../../../../tests/shaders/render_flat.metallib");
+        let vertex = function(&device, vbuf, "render_vbuf");
+        let fragment = function(&device, flat, "render_flat");
+        let mut desc = FullRenderPipelineDesc::new(&vertex, Some(&fragment));
+        desc.colors = vec![(
+            0,
+            ColorAttachmentDesc {
+                pixel_format: 70,
+                blending_enabled: true,
+                destination_rgb_blend_factor: 1,
+                ..ColorAttachmentDesc::default()
+            },
+        )];
+        let state = device
+            .new_render_pipeline_state_full(&desc)
+            .unwrap()
+            .unwrap();
+        let floats = |values: &[f32]| {
+            values
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let positions = |x, right| [x, -1., 0., 1., right, -1., 0., 1., x, 3., 0., 1.];
+        let vertices = floats(&[positions(-1., 1.), positions(-0.5, 2.5)].concat());
+        let a = shared(&device, &vertices);
+        let b_vertices = floats(&positions(0., 2.));
+        let b = shared(&device, &b_vertices);
+        let increment = shared(&device, &floats(&[0., 1. / 255., 0., 1.]));
+        let marker = shared(&device, &floats(&[0., 0., 1., 1.]));
+        let results = shared(&device, &[0; 8]);
+        let other_platform = RtPlatform::new();
+        let other_device = other_platform
+            .system_default_device()
+            .ok_or("no second Vulkan device")?;
+        let foreign = shared(&other_device, &b_vertices);
+        let draw = VertexDraw {
+            buffer: Some(&a),
+            offset: 0,
+            index: 0,
+            primitive_type: TRIANGLE,
+            vertex_start: 0,
+            vertex_count: 3,
+        };
+        let on = OnFault::Return;
+        let target = device
+            .new_texture(
+                on,
+                &platform.texture_descriptor(&TextureDesc {
+                    width: 4,
+                    height: 4,
+                    usage: 5,
+                    ..TextureDesc::default()
+                }),
+            )
+            .unwrap()
+            .unwrap();
+        let render = |draws: &[VertexDraw<'_, RtPlatform>], batch, visibility, operands: bool| {
+            let pass = pass(&target, 2);
+            if visibility {
+                pass.set_pass(&PassSet {
+                    visibility_result_buffer: Some(Some(&results)),
+                    ..PassSet::default()
+                });
+            }
+            let cb = queue.command_buffer(on).unwrap().unwrap();
+            if !operands {
+                cb.names_work(&Arc::new(WorkNames::new(1)));
+            }
+            let encoder = cb.render_encoder(on, &pass).unwrap().unwrap();
+            encoder
+                .encode(
+                    on,
+                    RenderCmd::SetRenderPipelineState {
+                        pipeline_state: Some(&state),
+                    },
+                )
+                .unwrap();
+            let fragment = |buffer| RenderCmd::SetFragmentBuffer {
+                buffer: Some(buffer),
+                offset: 0,
+                index: 0,
+            };
+            encoder.encode(on, fragment(&increment)).unwrap();
+            encoder
+                .encode(
+                    on,
+                    RenderCmd::SetVertexBuffer {
+                        buffer: Some(&increment),
+                        offset: 0,
+                        index: 1,
+                    },
+                )
+                .unwrap();
+            encoder.encode(on, draw.vertex_buffer()).unwrap();
+            let before = counters.metrics();
+            DRAW_REFUSALS.set(Some(Vec::new()));
+            if batch {
+                encoder.encode_draws(on, draws).unwrap();
+            } else {
+                encode_each(&encoder, on, draws).unwrap();
+            }
+            let bound = encoder
+                .open
+                .lock()
+                .borrow_mut()
+                .naming
+                .names()
+                .unwrap()
+                .bound_buffers
+                .clone();
+            encoder.encode(on, fragment(&marker)).unwrap();
+            encoder.encode(on, draw.primitives()).unwrap();
+            let refusals = DRAW_REFUSALS.take().unwrap();
+            encoder.encode(on, RenderCmd::EndEncoding).unwrap();
+            cb.commit(on).unwrap();
+            cb.wait_until_completed(on).unwrap();
+            assert_eq!(cb.status(), CommandBufferStatus::COMPLETED);
+            let mut pixels = [0; 64];
+            target.read_pixels(&mut pixels, 16);
+            let after = counters.metrics();
+            (
+                (pixels, refusals, bound),
+                (
+                    after.multi_draw_calls - before.multi_draw_calls,
+                    after.multi_draw_items - before.multi_draw_items,
+                ),
+            )
+        };
+        let long: [_; 68] = std::array::from_fn(|i| VertexDraw {
+            offset: if i % 2 == 0 { 0 } else { 48 },
+            ..draw
+        });
+        let (direct, _) = render(&long, false, false, false);
+        let (batched, mdi) = render(&long, true, false, false);
+        assert_eq!(batched, direct);
+        assert!(
+            direct
+                .0
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| (2..255).contains(&pixel[1]))
+        );
+        match device.rt().draw_indirect_limit() {
+            0..8 => assert_eq!(mdi, (0, 0)),
+            8..31 => assert!(mdi.0 > 0 && mdi.1 > 0),
+            _ => assert_eq!(mdi, (2, 63)),
+        }
+        println!(
+            "68 draws: 16/16 identical pixels, {} MDI calls, {} indirect draws",
+            mdi.0, mdi.1
+        );
+        for (draws, visibility, operands) in [
+            (&long[..8], false, false),
+            (&long[..], true, false),
+            (&long[..], false, true),
+        ] {
+            let (batched, mdi) = render(draws, true, visibility, operands);
+            assert_eq!(batched, render(draws, false, visibility, operands).0);
+            assert_eq!(mdi, (0, 0));
+        }
+        let wide = u64::from(u32::MAX) + 1;
+        let switched = VertexDraw {
+            buffer: Some(&b),
+            ..draw
+        };
+        let foreign = VertexDraw {
+            buffer: Some(&foreign),
+            ..draw
+        };
+        for at in [0, 15, 31, 32, long.len() - 1] {
+            for exceptional in [
+                VertexDraw {
+                    index: wide,
+                    vertex_start: wide,
+                    ..draw
+                },
+                VertexDraw { index: 31, ..draw },
+                VertexDraw {
+                    vertex_start: wide,
+                    ..switched
+                },
+                VertexDraw {
+                    vertex_count: wide,
+                    ..switched
+                },
+                VertexDraw {
+                    primitive_type: u64::MAX,
+                    ..switched
+                },
+                VertexDraw { offset: 1, ..draw },
+                VertexDraw {
+                    offset: a.length() + 16,
+                    ..draw
+                },
+                VertexDraw {
+                    vertex_count: 0,
+                    ..draw
+                },
+                switched,
+                VertexDraw {
+                    buffer: None,
+                    ..draw
+                },
+            ] {
+                let mut draws = long;
+                draws[at] = exceptional;
+                assert_eq!(
+                    render(&draws, true, false, false).0,
+                    render(&draws, false, false, false).0,
+                    "position {at}"
+                );
+            }
+        }
+        for draw in [VertexDraw { offset: 1, ..draw }, foreign] {
+            let draws = [draw; 10];
+            let (direct, _) = render(&draws, false, false, false);
+            assert!(!direct.1.is_empty());
+            assert_eq!(render(&draws, true, false, false).0, direct);
+        }
+        let mut draws = long;
+        draws[31] = VertexDraw {
+            index: wide,
+            vertex_start: wide,
+            ..switched
+        };
+        draws[32] = VertexDraw {
+            primitive_type: u64::MAX,
+            ..switched
+        };
+        assert_eq!(
+            render(&draws[..33], true, false, false).0,
+            render(&draws[..33], false, false, false).0
+        );
+        let copied = copied_vertex_buffer(&device, &vertices)?;
+        let draws = long.map(|draw| VertexDraw {
+            buffer: Some(&copied),
+            ..draw
+        });
+        let (batched, mdi) = render(&draws, true, false, false);
+        assert_eq!(batched, render(&draws, false, false, false).0);
+        assert_eq!(mdi, (0, 0));
+        Ok(())
+    }
+
+    fn copied_vertex_buffer(
+        device: &RtObj<RtDevice>,
+        data: &[u8],
+    ) -> Result<RtObj<RtBuffer>, &'static str> {
+        use crate::core::host::HostPtr;
+        use crate::core::num::ToUsize as _;
+        use crate::core::platform::HostRange;
+        use std::alloc::{Layout, alloc_zeroed, dealloc};
+
+        let on = OnFault::Return;
+        let page = device.facts().page_size;
+        let layout =
+            Layout::from_size_align(page.to_usize(), page.to_usize()).map_err(|_| "page layout")?;
+        // SAFETY: the page layout has nonzero size.
+        let memory = HostPtr::from_ptr(unsafe { alloc_zeroed(layout) });
+        if memory == HostPtr::from_ptr(std::ptr::null_mut::<u8>()) {
+            return Err("page allocation");
+        }
+        // SAFETY: the page lives until the buffer's deallocator runs.
+        let bytes = unsafe { HostRange::new(memory, page) };
+        let buffer = device
+            .new_buffer_over_host_memory(
+                on,
+                bytes,
+                super::super::buffer::READ_ONLY,
+                // SAFETY: this frees the page once the copy and its users let it go.
+                Some(Box::new(move || unsafe {
+                    dealloc(memory.as_ptr(), layout)
+                })),
+            )
+            .map_err(|_| "buffer creation raised")?
+            .ok_or("no copied buffer")?;
+        assert!(buffer.copied().is_some());
+        assert!(super::super::copied::any());
+        // SAFETY: the vertices fit in the mapped page, and the copy was already initialized.
+        unsafe {
+            memory
+                .as_ptr::<u8>()
+                .copy_from_nonoverlapping(data.as_ptr(), data.len())
+        };
+        Ok(buffer)
+    }
+
+    #[test]
+    fn draw_batches_sync_a_copied_vertex_buffer_on_vulkan() -> Result<(), &'static str> {
+        let platform = RtPlatform::new();
+        let device = platform.system_default_device().ok_or("no Vulkan device")?;
+        let queue = device.new_command_queue().ok_or("no command queue")?;
+        let on = OnFault::Return;
+        let green = [0, 255, 0, 255];
+        let buffer = copied_vertex_buffer(&device, &vertices(&[green]))?;
+        let state = vdesc_state(&device, &function(&device, COLOR, "render_color"));
+        let target = device
+            .new_texture(
+                on,
+                &platform.texture_descriptor(&TextureDesc {
+                    width: 4,
+                    height: 4,
+                    usage: 5,
+                    ..TextureDesc::default()
+                }),
+            )
+            .map_err(|_| "texture creation raised")?
+            .ok_or("no render target")?;
+        let pass = pass(&target, 2);
+        let commands = queue
+            .command_buffer(on)
+            .map_err(|_| "command buffer raised")?
+            .ok_or("no command buffer")?;
+        let encoder = commands
+            .render_encoder(on, &pass)
+            .map_err(|_| "render encoder raised")?
+            .ok_or("no render encoder")?;
+        assert_eq!(
+            encoder.encode(
+                on,
+                RenderCmd::SetRenderPipelineState {
+                    pipeline_state: Some(&state)
+                }
+            ),
+            Ok(Encoded::RECORDED)
+        );
+        let draws = [VertexDraw {
+            buffer: Some(&buffer),
+            offset: 0,
+            index: 0,
+            primitive_type: TRIANGLE,
+            vertex_start: 0,
+            vertex_count: 3,
+        }];
+        assert_eq!(
+            encoder.batch_draws(on, &draws),
+            Some(Ok(Encoded::RECORDED)),
+            "taken as a batch"
+        );
+        assert_eq!(
+            encoder.encode(on, RenderCmd::EndEncoding),
+            Ok(Encoded::RECORDED)
+        );
+        assert_eq!(commands.commit(on), Ok(()));
+        assert_eq!(commands.wait_until_completed(on), Ok(()));
+        assert_eq!(commands.status(), CommandBufferStatus::COMPLETED);
+        let mut pixels = [0; 64];
+        target.read_pixels(&mut pixels, 16);
+        assert_eq!(pixels, std::array::from_fn(|i| green[i % 4]));
+        Ok(())
+    }
+
     /// A run of `encoding` holds the encoder: the run's own commands go through and draw, and a
     /// command another thread sends meanwhile waits for the run to end, then goes through.
     #[test]
@@ -1571,16 +2682,22 @@ mod tests {
                     },
                 ];
                 for cmd in draw {
-                    assert_eq!(encoder.encode(on, cmd), Ok(()));
+                    assert_eq!(encoder.encode(on, cmd), Ok(Encoded::RECORDED));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 assert!(!sent.load(std::sync::atomic::Ordering::SeqCst));
                 other
             });
-            assert_eq!(other.join().expect("the other thread's command"), Ok(()));
+            assert_eq!(
+                other.join().expect("the other thread's command"),
+                Ok(Encoded::RECORDED)
+            );
         });
         assert!(sent.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(encoder.encode(on, RenderCmd::EndEncoding), Ok(()));
+        assert_eq!(
+            encoder.encode(on, RenderCmd::EndEncoding),
+            Ok(Encoded::RECORDED)
+        );
         assert_eq!(made.commit(on), Ok(()));
         assert_eq!(made.wait_until_completed(on), Ok(()));
         assert_eq!(made.status(), CommandBufferStatus::COMPLETED);
@@ -1592,7 +2709,8 @@ mod tests {
     /// Render encoders clear, load and store their pass's attachment, draw through a pipeline
     /// state and a vertex buffer bound to them, and write their draws' visibility results; what
     /// rt has no form of is counted as its piece, what Metal's validation stops as Metal's
-    /// refusal, and the command buffer still completes.
+    /// refusal, each such command answering that it was refused and every other that it was
+    /// recorded, and the command buffer still completes.
     #[test]
     fn render_encoders_on_vulkan() {
         let platform = RtPlatform::new();
@@ -1723,8 +2841,8 @@ mod tests {
         assert_eq!(result(0), 16);
         assert_ne!(result(8), 0);
 
-        // In a pass of `Accumulate`, a mode is rt's gap and encodes nothing, counted, and the
-        // buffer keeps its bytes; the draws still draw.
+        // A pass of `Accumulate` writes as a pass of `Reset` does, each mode's result in place of
+        // the word at its offset, with no gap counted; the draws draw.
         // SAFETY: as above; no command buffer is in flight.
         unsafe { results.contents().as_ptr::<u8>().write_bytes(0xa5, 16) };
         let accumulated = pass(&target, 2);
@@ -1735,10 +2853,11 @@ mod tests {
         });
         let gaps = counted(RtRefusal::Gap.code());
         assert_eq!(run(&made(), &accumulated, draws()), done);
-        assert_eq!(counted(RtRefusal::Gap.code()), gaps + 2);
+        assert_eq!(counted(RtRefusal::Gap.code()), gaps);
         assert_eq!(texels(), every(green));
-        let kept_bytes = u64::from_le_bytes([0xa5; 8]);
-        assert_eq!((result(0), result(8)), (kept_bytes, kept_bytes));
+        assert_eq!(result(0), 16);
+        assert_ne!(result(8), 0);
+        assert_ne!(result(8), u64::from_le_bytes([0xa5; 8]));
 
         // A visibility result type Metal has none of: Metal's refusal at the encoder's creation,
         // nil, counted.
@@ -1858,14 +2977,29 @@ mod tests {
                 alpha: 0.0,
             },
         ];
-        for cmd in cmds {
-            assert_eq!(encoder.encode(on, cmd), Ok(()));
-        }
+        let answers: Vec<Encoded> = (cmds.into_iter())
+            .map(|cmd| encoder.encode(on, cmd).expect("never a raise"))
+            .collect();
         assert_eq!(counted(metal), before + 9);
         assert_eq!(counted(unbuilt), unbuilt_before + 1);
         assert_eq!(counted(gap), gap_before);
         assert_eq!(counted(pass_unbuilt), pass_before + 2);
         assert_eq!(counted(scale), scale_before + 1);
+        // Each command answers whether rt recorded it: refused where it stopped, each stop
+        // counted above (the tile size's two are no commands'), recorded otherwise.
+        let refused = answers.iter().filter(|a| !a.recorded()).count();
+        assert_eq!(refused, 9 + 1 + 1, "{answers:?}");
+        let last = answers.len() - 1;
+        assert_eq!(
+            (answers[0], answers[1], answers[last - 1], answers[last]),
+            (
+                Encoded::REFUSED,
+                Encoded::RECORDED,
+                Encoded::RECORDED,
+                Encoded::REFUSED
+            ),
+            "a draw with no pipeline state, the state, endEncoding, a command after it"
+        );
         assert_eq!(commands.commit(on), Ok(()));
         assert_eq!(commands.wait_until_completed(on), Ok(()));
         assert_eq!(commands.status(), done);
@@ -1988,7 +3122,7 @@ mod tests {
             RenderCmd::UseHeaps { heaps: &heaps },
             RenderCmd::EndEncoding,
         ] {
-            assert_eq!(encoder.encode(on, cmd), Ok(()));
+            assert_eq!(encoder.encode(on, cmd).map(Encoded::go_on), Ok(()));
         }
         drop(encoder);
         assert_eq!(held.commit(on), Ok(()));
@@ -2013,6 +3147,24 @@ mod tests {
         }
     }
 
+    /// The commands that set `state`, `points` at vertex buffer 0 and `factors` as the
+    /// tessellation factor buffer, then `draw`.
+    fn patched<'a>(
+        state: &'a RtObj<RtRenderPipeline>,
+        points: &'a RtObj<RtBuffer>,
+        factors: &'a RtObj<RtBuffer>,
+        draw: RenderCmd<'a, RtPlatform>,
+    ) -> Vec<RenderCmd<'a, RtPlatform>> {
+        let mut cmds = bound(state, points, draw);
+        let factors = RenderCmd::SetTessellationFactorBuffer {
+            buffer: Some(factors),
+            offset: 0,
+            instance_stride: 0,
+        };
+        cmds.insert(2, factors);
+        cmds
+    }
+
     /// The commands that set `state` and `vertices` at vertex buffer 0, then `draw`.
     fn bound<'a>(
         state: &'a RtObj<RtRenderPipeline>,
@@ -2035,10 +3187,12 @@ mod tests {
     /// Indirect draws of primitives, indexed primitives and patches each draw what the arguments
     /// written into their buffer say, read at the draw's offset as the draw runs: a vertex start,
     /// an index start and a base vertex, a patch start. Arguments of no vertices or patches draw
-    /// nothing. An offset off a multiple of 4 is Metal's refusal (`Refusal::IndirectOffset`), one
-    /// without the arguments' bytes after it rt's refusal on a rule of its own
-    /// (`Refusal::IndirectArgumentsPastEnd`), and a patch index buffer rt's gap, each counted and
-    /// drawing nothing. None is counted unbuilt.
+    /// nothing. Through a patch index buffer, the patch at the draw's position is the one the
+    /// `uint` there names, read past the buffer's offset. An offset off a multiple of 4 is Metal's
+    /// refusal (`Refusal::IndirectOffset`), and so is a patch index buffer's
+    /// (`Refusal::PatchIndexBufferOffset`); one without the arguments' bytes after it is rt's
+    /// refusal on a rule of its own (`Refusal::IndirectArgumentsPastEnd`); each is counted and
+    /// draws nothing. None is counted unbuilt or as a gap.
     #[test]
     fn indirect_draws_on_vulkan() {
         let platform = RtPlatform::new();
@@ -2150,11 +3304,14 @@ mod tests {
         // A word no draw reads; at byte 4 `MTLDrawPatchIndirectArguments` of 1 patch from patch 1
         // (patch count, instance count, patch start, base instance); at byte 20 of no patches.
         let patch_arguments = &shared(&device, &words(&[0xeeee_eeee, 1, 1, 1, 0, 0, 1, 1, 0]));
-        let patch_draw = move |offset: u64, indexed: bool| {
+        // Patch indices: a word no draw reads, then patch 0 and patch 1.
+        let patch_indices = &shared(&device, &words(&[0xeeee_eeee, 0, 1]));
+        // The draw of the arguments at `offset`, through the patch indices from byte `indexed`.
+        let patch_draw = move |offset: u64, indexed: Option<u64>| {
             let draw = RenderCmd::DrawPatchesIndirect {
                 number_of_patch_control_points: 3,
-                patch_index_buffer: indexed.then_some(indices),
-                patch_index_buffer_offset: 0,
+                patch_index_buffer: indexed.map(|_| patch_indices),
+                patch_index_buffer_offset: indexed.unwrap_or(0),
                 indirect_buffer: patch_arguments,
                 indirect_buffer_offset: offset,
             };
@@ -2169,13 +3326,223 @@ mod tests {
             );
             cmds
         };
-        assert_eq!(drawn(patch_draw(4, false)), every(blue));
-        assert_eq!(drawn(patch_draw(20, false)), every(red));
-        assert_eq!(drawn(patch_draw(4, true)), every(red));
-        assert_eq!(counted(gap), before.1 + 1);
-        assert_eq!(counted(ours), before.3 + 1);
+        assert_eq!(drawn(patch_draw(4, None)), every(blue));
+        assert_eq!(drawn(patch_draw(20, None)), every(red));
+        // The patch at position 1 through the patch indices: the word at byte 4 names patch 0,
+        // the one at byte 8 patch 1.
+        assert_eq!(drawn(patch_draw(4, Some(0))), every(red));
+        assert_eq!(drawn(patch_draw(4, Some(4))), every(blue));
         assert_eq!(counted(metal), before.0 + 1);
+        // Patch indices at an offset off a multiple of 4.
+        assert_eq!(drawn(patch_draw(4, Some(2))), every(red));
+        assert_eq!(counted(metal), before.0 + 2);
+        assert_eq!(counted(gap), before.1);
+        assert_eq!(counted(ours), before.3 + 1);
         assert_eq!(counted(unbuilt), before.2);
+    }
+
+    /// Indexed patch draws (`drawIndexedPatches:...`), direct and indirect, through a state of a
+    /// control-point index type: control point `j` of a patch is the vertex the index at
+    /// `patch_id * 3 + j` of the control-point index buffer names, read past the buffer's offset
+    /// as the state's index type, and `patch_id` is the `uint` at the patch's position in the
+    /// patch index buffer where the draw has one, its position where not. Each draws what a patch
+    /// draw of the vertices so named draws. Metal's refusals, each counted and drawing nothing: an
+    /// indexed patch draw through a state of no control-point index type, a patch draw through a
+    /// state of one, and an index buffer at an offset off a multiple of its index's size, 4 for
+    /// patch indices. None is counted unbuilt, as a gap or as rt's own refusal.
+    #[test]
+    fn indexed_patch_draws_on_vulkan() {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let on = OnFault::Return;
+        let queue = device.new_command_queue().expect("a command queue");
+        let made = || {
+            let made = queue.command_buffer(on).expect("never a raise");
+            made.expect("a command buffer")
+        };
+        let done = CommandBufferStatus::COMPLETED;
+        let (metal, gap) = (RtRefusal::Refused.code(), RtRefusal::Gap.code());
+        let (unbuilt, ours) = (Unbuilt::RenderCommand.code(), RtRefusal::Ours.code());
+        let before = [metal, gap, unbuilt, ours].map(counted);
+        let target = device.new_texture(
+            on,
+            &platform.texture_descriptor(&TextureDesc {
+                width: 4,
+                height: 4,
+                usage: 5,
+                ..TextureDesc::default()
+            }),
+        );
+        let target = target.expect("never a raise").expect("a render target");
+        // Each draw's texels, in a pass of its own that clears the target to opaque black: blue
+        // where a triangle facing front covers it, red where one facing back does.
+        let opaque = ClearColor {
+            alpha: 1.0,
+            ..ClearColor::default()
+        };
+        let drawn = |cmds| {
+            assert_eq!(run(&made(), &pass_cleared(&target, 2, opaque), cmds), done);
+            let mut texels = [0u8; 64];
+            target.read_pixels(&mut texels, 16);
+            texels
+        };
+        let every = |texel: [u8; 4]| -> [u8; 64] { std::array::from_fn(|i| texel[i % 4]) };
+        let (black, red, blue) = ([0, 0, 0, 255], [255, 0, 0, 255], [0, 0, 255, 255]);
+
+        // States of `render_tess_bump_cp` and `render_tess_facing` whose vertex descriptor reads
+        // each control point's `float2` from vertex buffer 0, stepping per patch control point:
+        // of the control-point index types `None`, `UInt16` and `UInt32`.
+        let vertex = function(&device, BUMP, "render_tess_bump_cp");
+        let facing = function(&device, BUMP, "render_tess_facing");
+        let state = |control_point_index_type: u64| {
+            let mut desc = FullRenderPipelineDesc::new(&vertex, Some(&facing));
+            desc.vertex_descriptor = Some(VertexDesc {
+                layouts: vec![BufferLayoutDesc {
+                    buffer_index: 0,
+                    stride: 8,
+                    step_function: 4,
+                    step_rate: 1,
+                }],
+                attributes: vec![AttributeDesc {
+                    attribute_index: 0,
+                    format: 29,
+                    offset: 0,
+                    buffer_index: 0,
+                }],
+            });
+            desc.colors = vec![(
+                0,
+                ColorAttachmentDesc {
+                    pixel_format: 70,
+                    ..ColorAttachmentDesc::default()
+                },
+            )];
+            desc.tessellation = TessellationDesc {
+                control_point_index_type,
+                ..TessellationDesc::default()
+            };
+            let state = device.new_render_pipeline_state_full(&desc);
+            state.expect("a render state").expect("a render state")
+        };
+        let (plain, short, long) = (&state(0), &state(1), &state(2));
+        // Vertices 0 to 2 at (0, 0), which draw no pixel; 3 to 5 a triangle over the target.
+        // Factors of 1 (`half`, edges and inside) for every patch, Metal's default step function
+        // reading the first patch's for each.
+        let mut point_bytes = vec![0u8; 24];
+        for (x, y) in [(-1.0f32, -1.0f32), (3.0, -1.0), (-1.0, 3.0)] {
+            point_bytes.extend_from_slice(&x.to_le_bytes());
+            point_bytes.extend_from_slice(&y.to_le_bytes());
+        }
+        let points = &shared(&device, &point_bytes);
+        let factors = &shared(&device, &words(&[0x3c00_3c00, 0x3c00_3c00]));
+        // Control-point indices, an index no draw reads, then for patches 0, 1 and 2 vertices
+        // 3, 4, 5; 0, 0, 0; and 3, 4, 5 again: 16-bit ones from byte 2, 32-bit ones from byte 4.
+        let listed = [0u16, 3, 4, 5, 0, 0, 0, 3, 4, 5];
+        let halves: Vec<u8> = listed.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let short_indices = &shared(&device, &halves);
+        let long_indices = &shared(&device, &words(&listed.map(u32::from)));
+        // Patch indices: patch 1, then patch 2.
+        let patch_indices = &shared(&device, &words(&[1, 2]));
+
+        // A patch draw of patch 1 through the state of no index type draws vertices 3 to 5, the
+        // draw every other one is held to; one of patch 0 draws vertices 0 to 2, no pixel; and
+        // one of the patch at position 0 through the patch indices draws patch 1.
+        let patches = |patch_start: u64, through: bool| RenderCmd::DrawPatches {
+            number_of_patch_control_points: 3,
+            patch_start,
+            patch_count: 1,
+            patch_index_buffer: through.then_some(patch_indices),
+            patch_index_buffer_offset: 0,
+            instance_count: 1,
+            base_instance: 0,
+        };
+        let triangle = drawn(patched(plain, points, factors, patches(1, false)));
+        assert!(
+            triangle == every(blue) || triangle == every(red),
+            "the triangle over the target, facing one way: {triangle:?}"
+        );
+        assert_eq!(
+            drawn(patched(plain, points, factors, patches(0, false))),
+            every(black)
+        );
+        let through = patches(0, true);
+        assert_eq!(drawn(patched(plain, points, factors, through)), triangle);
+
+        // Indexed patch draws of one patch from `patch_start`, through the 32-bit indices where
+        // `long` (else the 16-bit ones) from byte `offset`, and the patch indices from byte
+        // `patch_offset` where given.
+        let indexed = |patch_start: u64, (long, offset): (bool, u64), patch_offset: Option<u64>| {
+            RenderCmd::DrawIndexedPatches {
+                number_of_patch_control_points: 3,
+                patch_start,
+                patch_count: 1,
+                patch_index_buffer: patch_offset.map(|_| patch_indices),
+                patch_index_buffer_offset: patch_offset.unwrap_or(0),
+                control_point_index_buffer: if long { long_indices } else { short_indices },
+                control_point_index_buffer_offset: offset,
+                instance_count: 1,
+                base_instance: 0,
+            }
+        };
+        let (shorts, longs) = ((false, 2), (true, 4));
+        // Patch 0 through the indices is vertices 3 to 5, and patch 1 vertices 0 to 2.
+        let draw = indexed(0, shorts, None);
+        assert_eq!(drawn(patched(short, points, factors, draw)), triangle);
+        let draw = indexed(1, shorts, None);
+        assert_eq!(drawn(patched(short, points, factors, draw)), every(black));
+        let draw = indexed(0, longs, None);
+        assert_eq!(drawn(patched(long, points, factors, draw)), triangle);
+        // Through the patch indices: the patch at position 0 is patch 1 (from byte 0) or patch 2
+        // (from byte 4), and the one at position 1 patch 2 (from byte 0).
+        let draw = indexed(0, shorts, Some(0));
+        assert_eq!(drawn(patched(short, points, factors, draw)), every(black));
+        let draw = indexed(0, shorts, Some(4));
+        assert_eq!(drawn(patched(short, points, factors, draw)), triangle);
+        let draw = indexed(1, longs, Some(0));
+        assert_eq!(drawn(patched(long, points, factors, draw)), triangle);
+        assert_eq!([metal, gap, unbuilt, ours].map(counted), before);
+
+        // A word no draw reads; at byte 4 `MTLDrawPatchIndirectArguments` of 1 patch from patch 0
+        // (patch count, instance count, patch start, base instance); at byte 20 of no patches.
+        let arguments = &shared(&device, &words(&[0xeeee_eeee, 1, 1, 0, 0, 0, 1, 1, 0]));
+        let indirect = |(long, offset): (bool, u64), patch_offset: Option<u64>, at: u64| {
+            RenderCmd::DrawIndexedPatchesIndirect {
+                number_of_patch_control_points: 3,
+                patch_index_buffer: patch_offset.map(|_| patch_indices),
+                patch_index_buffer_offset: patch_offset.unwrap_or(0),
+                control_point_index_buffer: if long { long_indices } else { short_indices },
+                control_point_index_buffer_offset: offset,
+                indirect_buffer: arguments,
+                indirect_buffer_offset: at,
+            }
+        };
+        let draw = indirect(shorts, None, 4);
+        assert_eq!(drawn(patched(short, points, factors, draw)), triangle);
+        let draw = indirect(shorts, None, 20);
+        assert_eq!(drawn(patched(short, points, factors, draw)), every(black));
+        let draw = indirect(longs, Some(0), 4);
+        assert_eq!(drawn(patched(long, points, factors, draw)), every(black));
+        let draw = indirect(longs, Some(4), 4);
+        assert_eq!(drawn(patched(long, points, factors, draw)), triangle);
+        assert_eq!([metal, gap, unbuilt, ours].map(counted), before);
+
+        // Metal's refusals: indexed patch draws through the state of no index type, a patch draw
+        // through a state of one, 16-bit indices from an odd byte, 32-bit ones from byte 2, and
+        // patch indices from byte 2.
+        let refused = [
+            patched(plain, points, factors, indexed(0, shorts, None)),
+            patched(plain, points, factors, indirect(shorts, None, 4)),
+            patched(short, points, factors, patches(1, false)),
+            patched(short, points, factors, indexed(0, (false, 1), None)),
+            patched(long, points, factors, indexed(0, (true, 2), None)),
+            patched(long, points, factors, indirect(longs, Some(2), 4)),
+        ];
+        let n = refused.len().to_u64();
+        for cmds in refused {
+            assert_eq!(drawn(cmds), every(black));
+        }
+        let [m, g, u, o] = before;
+        assert_eq!([metal, gap, unbuilt, ours].map(counted), [m + n, g, u, o]);
     }
 
     /// A pass of a render target array length of 2 from slice 0 of a 2D array texture of 2
@@ -2531,7 +3898,12 @@ mod tests {
                 ComputeCmd::EndEncoding,
             ];
             for cmd in cmds {
-                assert_eq!(encoder.encode(on, cmd), Ok(()));
+                assert_eq!(
+                    encoder
+                        .encode(on, cmd)
+                        .map(crate::core::platform::Encoded::go_on),
+                    Ok(())
+                );
             }
             assert_eq!(commands.commit(on), Ok(()));
             assert_eq!(commands.wait_until_completed(on), Ok(()));
@@ -2782,7 +4154,12 @@ mod tests {
                 ComputeCmd::EndEncoding,
             ];
             for cmd in cmds {
-                assert_eq!(encoder.encode(on, cmd), Ok(()));
+                assert_eq!(
+                    encoder
+                        .encode(on, cmd)
+                        .map(crate::core::platform::Encoded::go_on),
+                    Ok(())
+                );
             }
             assert_eq!(made.commit(on), Ok(()));
             assert_eq!(made.wait_until_completed(on), Ok(()));
@@ -2947,10 +4324,17 @@ mod tests {
             let commands = made();
             let encoder = commands.blit_encoder(on).expect("never a raise");
             let encoder = encoder.expect("a blit encoder");
+            // Each command answers refused exactly where rt counted its refusal.
             for cmd in cmds {
-                assert_eq!(encoder.encode(on, cmd), Ok(()));
+                let before = refusals();
+                let answer = encoder.encode(on, cmd).expect("never a raise");
+                let refused = refusals() - before;
+                assert_eq!(answer.recorded(), refused == 0, "{answer:?}, {refused}");
             }
-            assert_eq!(encoder.encode(on, BlitCmd::EndEncoding), Ok(()));
+            assert_eq!(
+                encoder.encode(on, BlitCmd::EndEncoding),
+                Ok(crate::core::platform::Encoded::RECORDED)
+            );
             assert_eq!(commands.commit(on), Ok(()));
             assert_eq!(commands.wait_until_completed(on), Ok(()));
             assert_eq!(commands.status(), done);
@@ -3004,8 +4388,14 @@ mod tests {
             indirect_command_buffer: &icb,
             execution_range: NsRange::new(0, 2),
         };
-        assert_eq!(encoder.encode(on, execution), Ok(()));
-        assert_eq!(encoder.encode(on, ComputeCmd::EndEncoding), Ok(()));
+        assert_eq!(
+            encoder.encode(on, execution),
+            Ok(crate::core::platform::Encoded::REFUSED)
+        );
+        assert_eq!(
+            encoder.encode(on, ComputeCmd::EndEncoding),
+            Ok(crate::core::platform::Encoded::RECORDED)
+        );
         assert_eq!(commands.commit(on), Ok(()));
         assert_eq!(commands.wait_until_completed(on), Ok(()));
         assert_eq!(commands.status(), done);

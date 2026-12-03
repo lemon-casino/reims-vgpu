@@ -272,6 +272,16 @@ impl<P: Platform> PresentQueue<P> {
         self.state.lock().queues.insert(queue, poster);
     }
 
+    /// Advances the finished watermark for a restored queue so pre-suspend surface writers never stall.
+    pub(crate) fn restore_finished(&self, queue: u64, seqno: u64) {
+        if seqno == 0 {
+            return;
+        }
+        let mut st = self.state.lock();
+        let done = st.finished.entry(queue).or_insert(0);
+        *done = (*done).max(seqno);
+    }
+
     /// Shows IOSurface `id`'s `texture` (`None`: the scanout) on display `display`, with the
     /// colour stages `color` sets, once each command buffer in `writers` has finished, and
     /// `fill`, its surface's device cache's fill, where it has one, and every present of the
@@ -575,7 +585,8 @@ impl<P: Platform> PresentQueue<P> {
             late,
             ..
         } = state;
-        for (presents, presented) in waiting.iter_mut().zip(&self.presented) {
+        for (display, (presents, presented)) in waiting.iter_mut().zip(&self.presented).enumerate()
+        {
             loop {
                 let ready = presents.front().is_some_and(|front| {
                     front.fill.as_ref().is_none_or(FillWait::done)
@@ -604,6 +615,11 @@ impl<P: Platform> PresentQueue<P> {
                         },
                     });
                     late.shown(&shown.taken, shown.last, fill, past, now);
+                }
+                // A surface's show is a frame for the report's pacing line; a kept present shows
+                // none.
+                if matches!(shown.shows, Shows::Surface(..)) {
+                    reims_vgpu_vulkan::pacing::presented(display);
                 }
                 gone.extend(presented.show(shown.shows, shown.color, shown.answer, shown.taken));
             }
@@ -1159,6 +1175,12 @@ impl Drawing {
     /// Whether the draw took no present and holds no answer: none was shown when it began.
     pub(crate) fn is_empty(&self) -> bool {
         self.took.is_empty() && self.reads.is_none()
+    }
+
+    /// The number of the latest present shown when the draw began, where any was, and how many
+    /// presents the draw took: none where it draws again what an earlier draw took.
+    pub(crate) fn latest(&self) -> (Option<u64>, u64) {
+        (self.reads, self.took.end.saturating_sub(self.took.start))
     }
 }
 

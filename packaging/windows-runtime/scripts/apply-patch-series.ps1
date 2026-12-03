@@ -69,24 +69,33 @@ foreach ($p in $series) {
     $file = Join-Path $patchesDir $p.Name
     if (-not (Test-Path -LiteralPath $file)) { throw "Patch listed in series.txt is missing: $file" }
     $dir = $repositories[$p.Target]
-    # git -C into a missing or uninitialised submodule falls back to the outer
-    # repository, where "git apply" silently skips paths outside the current
-    # directory and reports success. Require $dir to be its own work tree.
-    $top = (& git -C $dir rev-parse --show-toplevel 2>$null)
-    if ($LASTEXITCODE -ne 0 -or -not $top -or
-        [IO.Path]::GetFullPath($top.Trim()).TrimEnd([char[]]'\/') -ne [IO.Path]::GetFullPath($dir).TrimEnd([char[]]'\/')) {
-        throw "$dir is not a checked-out git work tree for $($p.Target)"
+    $applyDirArgs = @()
+    if ($p.Target -eq 'vendor/qemu' -and -not (Test-Path -LiteralPath (Join-Path $dir '.git'))) {
+        if (-not (Test-Path -LiteralPath (Join-Path $dir 'configure'))) {
+            throw "$dir is neither a git submodule nor a vendored QEMU tree"
+        }
+        $dir = $ReimsRepo
+        $applyDirArgs = @('--directory=vendor/qemu')
+    } else {
+        # git -C into a missing or uninitialised submodule falls back to the outer
+        # repository, where "git apply" silently skips paths outside the current
+        # directory and reports success. Require $dir to be its own work tree.
+        $top = (& git -C $dir rev-parse --show-toplevel 2>$null)
+        if ($LASTEXITCODE -ne 0 -or -not $top -or
+            [IO.Path]::GetFullPath($top.Trim()).TrimEnd([char[]]'\/') -ne [IO.Path]::GetFullPath($dir).TrimEnd([char[]]'\/')) {
+            throw "$dir is not a checked-out git work tree for $($p.Target)"
+        }
     }
 
-    & git -C $dir apply --check $file 2>$null
+    & git -C $dir apply @applyDirArgs --check $file 2>$null
     if ($LASTEXITCODE -eq 0) {
-        & git -C $dir apply $file
+        & git -C $dir apply @applyDirArgs $file
         if ($LASTEXITCODE -ne 0) { throw "git apply $($p.Name) failed after a clean --check" }
         Write-Host "applied  $($p.Target)  $($p.Name)"
         $result.applied += $p.Name
         continue
     }
-    & git -C $dir apply --reverse --check $file 2>$null
+    & git -C $dir apply @applyDirArgs --reverse --check $file 2>$null
     if ($LASTEXITCODE -eq 0) {
         Write-Host "merged   $($p.Target)  $($p.Name)  (already in the tree: merged upstream? retire it per spec section 5 rule 4)"
         $result.merged += $p.Name
@@ -95,7 +104,7 @@ foreach ($p in $series) {
     $result.conflict = $p.Name
     Save-Result
     # Show git's own reason in the log.
-    & git -C $dir apply --check $file
+    & git -C $dir apply @applyDirArgs --check $file
     throw "$($p.Name) neither applies nor is already upstream in $dir. Stop: don't edit patches automatically (AGENTS.md rule 4)."
 }
 $global:LASTEXITCODE = 0

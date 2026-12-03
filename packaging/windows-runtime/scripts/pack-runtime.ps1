@@ -126,12 +126,21 @@ $id          = if ($ReleaseId -and $ReleaseId.Trim()) { $ReleaseId.Trim() } else
 if ($SuspendCompatID -and $id -cnotmatch ('^' + [regex]::Escape($SuspendCompatID) + '(?:-p[1-9][0-9]*)?$')) {
     throw "Suspend compatibility ID $SuspendCompatID does not match release $id"
 }
-$qemuRepo    = Join-Path $ReimsRepo 'vendor\qemu'
-$qemuCommit  = (git -C $qemuRepo rev-parse HEAD).Trim()
-$reimsOrigin = git -C $ReimsRepo config --get remote.origin.url 2>$null
-$qemuOrigin = git -C $ReimsRepo config --file .gitmodules --get submodule.vendor/qemu.url
-$reimsSource = Get-GitHubSource $reimsOrigin 'steelbrain/reims-vgpu'
-$qemuSource = Get-GitHubSource $qemuOrigin 'steelbrain/qemu-reims-vgpu'
+$qemuRepo        = Join-Path $ReimsRepo 'vendor\qemu'
+$qemuIsSubmodule = Test-Path -LiteralPath (Join-Path $qemuRepo '.git')
+$reimsOrigin     = git -C $ReimsRepo config --get remote.origin.url 2>$null
+$reimsSource     = Get-GitHubSource $reimsOrigin 'steelbrain/reims-vgpu'
+if ($qemuIsSubmodule) {
+    $qemuCommit = (git -C $qemuRepo rev-parse HEAD).Trim()
+    $qemuOrigin = git -C $ReimsRepo config --file .gitmodules --get submodule.vendor/qemu.url
+    $qemuSource = Get-GitHubSource $qemuOrigin 'steelbrain/qemu-reims-vgpu'
+} else {
+    if (-not (Test-Path -LiteralPath (Join-Path $qemuRepo 'configure'))) {
+        throw "Vendored vendor/qemu is missing configure: $qemuRepo"
+    }
+    $qemuCommit = $fullCommit
+    $qemuSource = $reimsSource
+}
 $capabilities = @()
 $runtimeFeatures = Join-Path $ReimsRepo 'reims-go-runtime.json'
 if (Test-Path -LiteralPath $runtimeFeatures) {
@@ -305,7 +314,7 @@ function Get-Undeclared([string]$repo, [string]$target, [string[]]$statusArgs) {
     })
 }
 $otherCtl  = Get-Undeclared $ReimsRepo 'reims-vgpu'  @('--ignore-submodules=all')
-$otherQemu = Get-Undeclared $qemuRepo  'vendor/qemu' @('--untracked-files=no')
+$otherQemu = if ($qemuIsSubmodule) { Get-Undeclared $qemuRepo 'vendor/qemu' @('--untracked-files=no') } else { @() }
 $utilStatusArgs = if ($UtilRepo) { '--untracked-files=all' } else { '--untracked-files=no' }
 $otherUtil = Get-Undeclared $utilTree 'reims-util' @($utilStatusArgs)
 $m2vStatusArgs = if ($Metal2VulkanRepo) { '--untracked-files=all' } else { '--untracked-files=no' }
@@ -419,7 +428,9 @@ function Export-GitTree([string]$repo, [string]$rev, [string]$dest) {
     Remove-Item -LiteralPath $tar -Force
 }
 Export-GitTree $ReimsRepo $fullCommit (Join-Path $srcDir "reims-vgpu-$commit")
-Export-GitTree $qemuRepo $qemuCommit (Join-Path $srcDir "reims-vgpu-$commit\vendor\qemu")
+if ($qemuIsSubmodule) {
+    Export-GitTree $qemuRepo $qemuCommit (Join-Path $srcDir "reims-vgpu-$commit\vendor\qemu")
+}
 # QEMU's meson wraps downloaded for this build (dtc, keycodemapdb, ...): part of what was built.
 Get-ChildItem -LiteralPath (Join-Path $qemuRepo 'subprojects') -Directory |
     Where-Object { $_.Name -ne 'packagecache' -and -not (Test-Path -LiteralPath (Join-Path $srcDir "reims-vgpu-$commit\vendor\qemu\subprojects\$($_.Name)")) } |

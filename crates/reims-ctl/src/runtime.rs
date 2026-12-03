@@ -17,6 +17,12 @@
 //!
 //! QEMU's stdout and stderr go to `logs/qemu.log`, kept for the last five starts
 //! (`qemu.1.log`, ...), the serial console's likewise.
+//!
+//! A start whose VM shows its screen in reims-vgpu's own window waits, once QMP answers, for the
+//! library's line saying whether the window shows ([`start_window`]): its first frame presented,
+//! or why none shows (docs/api.md, "The window's lines"). So the start says the window is open
+//! only once it is, never for a window that opened and stays empty: on Wayland such a window
+//! never appears, its entry in the task bar alone showing.
 
 use crate::host::{Host, Os, Profile};
 use crate::qemu::{self, Ctx, Invocation};
@@ -67,6 +73,138 @@ fn alive(pid: i32) -> bool {
 
 pub fn running(vm: &Vm) -> bool {
     pid(vm).is_some()
+}
+
+/// A running VM that QEMU has paused because the host's disk is full. Each disk of a VM is
+/// QEMU's `-drive` (or `-blockdev`) on its AHCI or virtio device, whose write errors take
+/// QEMU's default, `werror=enospc`: a write that fails with ENOSPC stops the VM, and any other
+/// failure goes to the guest (`blk_error_action`; QEMU's NVMe device gives the guest every
+/// failure). QEMU's file driver reports a full file system as ENOSPC on every host: file-posix
+/// on Linux and macOS, and on Windows vendor/qemu's file-win32 and its native AIO, which map
+/// `ERROR_DISK_FULL` and `ERROR_HANDLE_DISK_FULL` to it. While the VM is paused, QMP's
+/// `query-status` answers `io-error`, and `query-block` gives the disk with `io-status`
+/// `nospace` and the file QEMU writes for it. QMP's `cont` resumes the VM, and QEMU runs the
+/// failed writes again, which the guest never saw fail. Read from QEMU's code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskFull {
+    /// The file QEMU could not write, as `query-block` names it (a qcow2 disk's own image).
+    pub file: Option<String>,
+}
+
+impl DiskFull {
+    /// The file QEMU could not write, as a user names it, and where to free space for it.
+    fn what(&self) -> (String, &'static str) {
+        match &self.file {
+            Some(f) => (
+                crate::paths::tilde(Path::new(f)),
+                "free space on the disk that holds it",
+            ),
+            None => ("one of its disks".into(), "free space on the host's disk"),
+        }
+    }
+
+    /// What the VM's state says of it: why it is paused, and what to do.
+    pub fn explain(&self, vm: &Vm) -> String {
+        let (what, free) = self.what();
+        format!(
+            "the host's disk is full, and QEMU could not write {what}. To go on, {free}, then \
+             resume the VM (reims-ctl resume {}, or R in the interface): its guest carries on \
+             from where it stopped",
+            vm.name()
+        )
+    }
+
+    /// What a stop says as it powers the VM off ([`stop`]): what that loses, and the other way
+    /// out.
+    fn lost(&self, vm: &Vm) -> String {
+        let (what, free) = self.what();
+        format!(
+            "paused because the host's disk is full (QEMU could not write {what}): powering it \
+             off loses the writes QEMU holds for its guest. The other way out: {free}, then \
+             reims-ctl resume {}. Powering off",
+            vm.name()
+        )
+    }
+
+    /// What a resume says where the VM paused again at once ([`resume`]).
+    fn again(&self, vm: &Vm) -> String {
+        let (what, free) = self.what();
+        format!(
+            "{} paused again: the host's disk is still full, and QEMU could not write {what}. \
+             First {free}, then resume it again",
+            vm.name()
+        )
+    }
+}
+
+/// How long reims-ctl waits for a running VM's QMP socket to say whether QEMU paused it
+/// ([`disk_full`]).
+pub const PAUSE_WAIT: Duration = Duration::from_secs(2);
+
+/// Whether QEMU has paused the running `vm` because the host's disk is full ([`DiskFull`]), as
+/// its QMP socket answers within `wait`: an error where it does not answer, as while another
+/// program's client is connected to it (qmp.rs).
+pub fn disk_full(vm: &Vm, wait: Duration) -> Result<Option<DiskFull>> {
+    let mut q = qmp::Qmp::connect(&vm.qmp_socket(), wait)?;
+    if q.execute("query-status", None)?["status"] != "io-error" {
+        return Ok(None);
+    }
+    Ok(full_disk(&q.execute("query-block", None)?))
+}
+
+/// The disk `query-block`'s answer, `blocks`, says found the host's disk full, if any.
+fn full_disk(blocks: &serde_json::Value) -> Option<DiskFull> {
+    let full = blocks
+        .as_array()?
+        .iter()
+        .find(|b| b["io-status"] == "nospace")?;
+    Some(DiskFull {
+        file: full["inserted"]["file"].as_str().map(str::to_string),
+    })
+}
+
+/// How long a resume watches the VM after QMP's `cont` for QEMU to pause it again: QEMU runs
+/// the writes that failed again as the VM resumes (virtio-blk's and IDE's restart of their
+/// failed requests on the VM's state change), and pauses it again where the disk is still full.
+const RESUME_WATCH: Duration = Duration::from_secs(2);
+
+/// Resumes `vm`, whatever paused it, with QMP's `cont`: where the host's disk was full
+/// ([`DiskFull`]), QEMU runs the writes that failed again, and the guest carries on from where it
+/// stopped. A VM that is not running, or runs, is refused, saying so, and a state QEMU's `cont`
+/// does not resume from gives QEMU's refusal. A VM that QEMU pauses again within
+/// [`RESUME_WATCH`], as it does at once where the host's disk is still full, is an error naming
+/// the disk, never a success.
+pub fn resume(vm: &Vm) -> Result<String> {
+    let name = vm.name();
+    if !running(vm) {
+        bail!("{name} is not running");
+    }
+    let mut q = qmp::Qmp::connect(&vm.qmp_socket(), Duration::from_secs(10))?;
+    if q.execute("query-status", None)?["running"] == true {
+        bail!("{name} is not paused: it runs");
+    }
+    q.execute("cont", None)?;
+    let until = Instant::now() + RESUME_WATCH;
+    while Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(200));
+        if q.execute("query-status", None)?["status"] == "io-error" {
+            let full = full_disk(&q.execute("query-block", None)?);
+            bail!("{}", full.unwrap_or(DiskFull { file: None }).again(vm));
+        }
+    }
+    Ok(format!(
+        "{name}: resumed; its guest carries on from where it stopped"
+    ))
+}
+
+/// A VM's state, as its summary states it: running, with QEMU's pid `pid`, or paused because
+/// the host's disk is full (`full`), or stopped.
+pub fn state_line(vm: &Vm, pid: Option<i32>, full: Option<&DiskFull>) -> String {
+    match (pid, full) {
+        (Some(p), Some(f)) => format!("paused (pid {p}): {}", f.explain(vm)),
+        (Some(p), None) => format!("running (pid {p})"),
+        (None, _) => "stopped".into(),
+    }
 }
 
 /// What is wrong with the host or the VM's files for a start, if anything.
@@ -880,6 +1018,31 @@ fn unit_active(unit: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// What a start's window did ([`Started::window`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartWindow {
+    /// It shows the VM's screen: QEMU's own window opened, or the library's presented its first
+    /// frame.
+    Open,
+    /// None shows the screen: the start opens none here (`None`: no window system, or kept
+    /// headless), or the library said why (`Some`, its words).
+    None(Option<String>),
+    /// The library's window had not shown within [`WINDOW_WAIT`].
+    NotShown,
+}
+
+/// How long a start waits for the library to say whether its window shows ([`start_window`]):
+/// the window opens as the device starts, and presents its first frame within about a second.
+const WINDOW_WAIT: Duration = Duration::from_secs(20);
+
+/// How the library's line starts that a display's window presented its first frame (docs/api.md,
+/// "The window's lines").
+const WINDOW_SHOWN: &str = "reims-vgpu: window shown: ";
+
+/// How the library's line starts that no window shows, or that a display's window stays empty,
+/// before its reason.
+const NO_WINDOW: &str = "reims-vgpu: no window: ";
+
 /// What [`start`] started.
 #[derive(Debug)]
 pub struct Started {
@@ -887,8 +1050,72 @@ pub struct Started {
     pub pid: i32,
     /// A warning about how QEMU runs ([`launch_note`]), for the start's output.
     pub note: Option<String>,
-    /// Whether the start opened a window on the host ([`qemu::opens_window`]).
-    pub window: bool,
+    /// Whether a window shows the VM's screen on the host ([`start_window`]).
+    pub window: StartWindow,
+}
+
+/// Where `vm`'s GPU is named by its driver's manifest alone, and QEMU's loader is limited to it
+/// ([`crate::qemu`]'s `VK_DRIVER_FILES`), that manifest found again in what the host's manifests'
+/// `probes` find now ([`crate::gpu::refind`], the module doc's "A VM's driver at its start"): one
+/// that moved is saved in its settings, and said to `progress`; a GPU no manifest offers now, or
+/// a manifest given by its path alone that is gone, ends the start with an error that names it
+/// and how to pick another GPU, before QEMU's loader can fail on it.
+fn refind_gpu(
+    vm: &mut Vm,
+    host: Host,
+    probes: &dyn Fn() -> Vec<Vec<crate::gpu::GpuInfo>>,
+    progress: &mut dyn FnMut(&str),
+) -> Result<()> {
+    let c = &vm.config;
+    let Some(file) = c.gpu.driver_file.clone() else {
+        return Ok(());
+    };
+    if !c.graphics().library() || !c.profile.gpu_choice(host) || c.gpu.select.is_some() {
+        return Ok(());
+    }
+    let pick = format!(
+        "reims-ctl gpus lists this host's GPUs, and reims-ctl set {} --gpu NUMBER gives the VM \
+         one (auto: the library's own pick)",
+        c.name
+    );
+    let Some(name) = c.gpu.name.clone() else {
+        if file.is_file() {
+            return Ok(());
+        }
+        bail!(
+            "{}'s GPU driver, {}, is no longer there: {pick}",
+            c.name,
+            file.display()
+        );
+    };
+    match crate::gpu::refind(&c.gpu, &probes()) {
+        crate::gpu::Driver::Kept => Ok(()),
+        crate::gpu::Driver::Moved(now) => {
+            let was = if file.exists() {
+                "offers it no more"
+            } else {
+                "is gone"
+            };
+            progress(&format!(
+                "the driver of its GPU, {name}, is {} now ({} {was}): saved in its settings",
+                now.display(),
+                file.display()
+            ));
+            vm.config.gpu.driver_file = Some(now);
+            vm.save()
+        }
+        crate::gpu::Driver::Gone => bail!(
+            "{}'s GPU, {name}, has no driver installed now: {} {}, and no other Vulkan driver \
+             on this host offers it. {pick}",
+            c.name,
+            file.display(),
+            if file.exists() {
+                "no longer offers it"
+            } else {
+                "is gone"
+            }
+        ),
+    }
 }
 
 /// Starts the VM, and returns QEMU's pid once QMP answers. A start Windows refused the VM's RAM
@@ -905,6 +1132,10 @@ pub fn start(vm: &Vm, host: Host, progress: &mut dyn FnMut(&str)) -> Result<Star
         );
     }
     preflight(vm, host)?;
+    // Its GPU's driver where the host has it now, saved where it moved.
+    let mut found = vm.clone();
+    refind_gpu(&mut found, host, &crate::gpu::probes, progress)?;
+    let vm = &found;
     if vm.config.profile == Profile::VmappleArm64 {
         crate::ambrosia::image()?;
         trim_aux(vm)?;
@@ -923,10 +1154,10 @@ pub fn start(vm: &Vm, host: Host, progress: &mut dyn FnMut(&str)) -> Result<Star
     }
     let note = launch_note(vm.name(), &launch);
     let sock = prepare_run(vm)?;
-    let started = |pid| Started {
+    let started = |pid, progress: &mut dyn FnMut(&str)| Started {
         pid,
         note: note.clone(),
-        window: qemu::opens_window(vm, &ctx),
+        window: start_window(vm, &ctx, progress),
     };
 
     let mut tries = 0;
@@ -963,7 +1194,7 @@ pub fn start(vm: &Vm, host: Host, progress: &mut dyn FnMut(&str)) -> Result<Star
             if let Some(p) = pid(vm) {
                 seen = true;
                 if qmp::Qmp::connect(&sock, Duration::from_secs(2)).is_ok() {
-                    return Ok(started(p));
+                    return Ok(started(p, progress));
                 }
             } else if seen || Instant::now() > deadline - Duration::from_secs(50) {
                 // QEMU wrote its pid file and exited, or never wrote it.
@@ -1004,7 +1235,7 @@ pub fn start(vm: &Vm, host: Host, progress: &mut dyn FnMut(&str)) -> Result<Star
             }
             if Instant::now() > deadline {
                 match pid(vm) {
-                    Some(p) => return Ok(started(p)),
+                    Some(p) => return Ok(started(p, progress)),
                     None => bail!("QEMU did not start:\n{}", tail(&vm.qemu_log(), 15)),
                 }
             }
@@ -1087,7 +1318,12 @@ pub fn stop(
             }
             std::thread::sleep(Duration::from_millis(300));
         }
-        progress(NO_SHUTDOWN);
+    }
+    // A VM QEMU paused does not shut down: its guest does not run.
+    match disk_full(vm, PAUSE_WAIT) {
+        Ok(Some(f)) => progress(&f.lost(vm)),
+        _ if !force => progress(NO_SHUTDOWN),
+        _ => {}
     }
     power_off(vm, p, &mut progress)
 }
@@ -1235,6 +1471,64 @@ pub fn tail(path: &Path, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
+/// The window of a start whose QEMU answers QMP: none where the start opens none
+/// ([`qemu::opens_window`]); QEMU's own, open, where the VM's graphics are QEMU's; and reims-vgpu's
+/// as the library's lines in QEMU's log since the start say ([`window_said`]), waited for up to
+/// [`WINDOW_WAIT`] while QEMU runs, telling `progress` once that it waits.
+fn start_window(vm: &Vm, ctx: &Ctx, progress: &mut dyn FnMut(&str)) -> StartWindow {
+    if !qemu::opens_window(vm, ctx) {
+        return StartWindow::None(None);
+    }
+    if !vm.config.graphics().library() {
+        return StartWindow::Open;
+    }
+    let until = Instant::now() + WINDOW_WAIT;
+    let mut told = false;
+    loop {
+        let said = window_said(&tail(&vm.qemu_log(), usize::MAX), vm.config.display.count);
+        if let Some(window) = said {
+            return window;
+        }
+        if Instant::now() >= until || pid(vm).is_none() {
+            return StartWindow::NotShown;
+        }
+        if !told {
+            progress("waiting for its window to show");
+            told = true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// What the library's lines in `log`, QEMU's log, say since the start's `----` of the windows of a
+/// VM of `displays` displays (docs/api.md, "The window's lines"): open once any window presented
+/// its first frame; none, with the reason, where no window opens at all, or once every display's
+/// window stays empty; `None` until one of those.
+pub fn window_said(log: &str, displays: u32) -> Option<StartWindow> {
+    let lines: Vec<&str> = log.lines().collect();
+    let run = match lines.iter().rposition(|l| l.trim() == "----") {
+        Some(i) => &lines[i + 1..],
+        None => &lines[..],
+    };
+    let mut empty = Vec::new();
+    for line in run {
+        if line.contains(WINDOW_SHOWN) {
+            return Some(StartWindow::Open);
+        }
+        if let Some(i) = line.find(NO_WINDOW) {
+            let why = line[i + NO_WINDOW.len()..].trim_end().to_string();
+            if !why.starts_with("display ") {
+                return Some(StartWindow::None(Some(why)));
+            }
+            empty.push(why);
+        }
+    }
+    if !empty.is_empty() && empty.len() >= displays.max(1) as usize {
+        return Some(StartWindow::None(empty.into_iter().next()));
+    }
+    None
+}
+
 /// A QEMU for tests: a process whose command line names `pidfile` and which writes its pid
 /// there once it runs, as QEMU's `-pidfile` does, running `secs` seconds. It returns once the
 /// pid file names it. A pid file the test wrote itself after `spawn` could name a process
@@ -1339,6 +1633,55 @@ impl Drop for TestQemu {
 mod tests {
     use super::*;
 
+    /// The window shows once the library's line says a window presented its first frame, since
+    /// the start's `----`; none shows where no window opens at all, with the library's reason, or
+    /// once every display's window stays empty; until then nothing is said yet. A line of an
+    /// earlier start counts for nothing
+    #[test]
+    fn a_start_s_window_is_what_the_library_said_of_it() {
+        let head = "reims-ctl 0.1.0 started t at now\nqemu-system-x86_64 -display none\n----\n";
+        let at = |lines: &str| format!("{head}{lines}");
+        assert_eq!(window_said(&at(""), 1), None);
+        assert_eq!(
+            window_said(&at("reims-vgpu INFO x: the window opens\n"), 1),
+            None
+        );
+        assert_eq!(
+            window_said(&at("reims-vgpu: window shown: display 0\n"), 1),
+            Some(StartWindow::Open)
+        );
+        // The user's report: the GPU presents to neither window system.
+        let neither = "this GPU cannot show a window on this desktop: it presents to neither \
+                       its Wayland compositor nor its X server";
+        assert_eq!(
+            window_said(&at(&format!("reims-vgpu: no window: {neither}\n")), 1),
+            Some(StartWindow::None(Some(neither.into())))
+        );
+        let empty = "reims-vgpu: no window: display 1's window stays empty: the GPU makes no \
+                     swapchain for it\n";
+        assert_eq!(
+            window_said(&at(empty), 2),
+            None,
+            "display 0's may still show"
+        );
+        assert_eq!(
+            window_said(
+                &at(&format!("{empty}reims-vgpu: window shown: display 0\n")),
+                2
+            ),
+            Some(StartWindow::Open)
+        );
+        let both = format!("{empty}{}", empty.replace("display 1", "display 0"));
+        assert_eq!(
+            window_said(&at(&both), 2),
+            Some(StartWindow::None(Some(
+                "display 1's window stays empty: the GPU makes no swapchain for it".into()
+            )))
+        );
+        let earlier = format!("reims-vgpu: window shown: display 0\n{head}");
+        assert_eq!(window_said(&earlier, 1), None, "an earlier start's");
+    }
+
     /// A start on reims-vgpu's GPU asks for Linux 7.2 or later: 7.1 is refused with the reason
     /// and what to do, as are Debian 13's 6.12 and the 6.18 line, and 7.2 and every later release
     /// start.
@@ -1387,6 +1730,149 @@ mod tests {
             "{e}"
         );
         assert_eq!(floor, Ok(()));
+    }
+
+    /// A VM on Windows, `t`, whose settings name its GPU by the manifest `file` alone: under the
+    /// GPU's `name` where there is one, else by the path only, as `--gpu FILE.json` gives it.
+    fn vm_with_driver(env: &crate::testenv::Env, name: Option<&str>, file: &Path) -> (Vm, Host) {
+        let d = env.root.join("vms/t");
+        std::fs::create_dir_all(&d).unwrap();
+        let mut config = format!(
+            "name = \"t\"\nprofile = \"q35-x86_64\"\ncpus = 2\nmemory_mib = 4096\n\
+             disk = \"disk.qcow2\"\n[gpu]\ndriver_file = \"{}\"\n",
+            crate::testenv::toml_path(file)
+        );
+        if let Some(n) = name {
+            config.push_str(&format!("name = \"{n}\"\n"));
+        }
+        config.push_str(
+            "[q35]\nopencore = \"opencore.qcow2\"\nfirmware_code = \"OVMF_CODE.fd\"\n\
+             firmware_vars = \"OVMF_VARS.fd\"\n",
+        );
+        std::fs::write(d.join(crate::vm::CONFIG_FILE), config).unwrap();
+        let windows = Host {
+            os: Os::Windows,
+            arch: crate::host::Arch::X86_64,
+        };
+        (Vm::load(&d).unwrap(), windows)
+    }
+
+    fn intel(file: &Path) -> crate::gpu::GpuInfo {
+        crate::gpu::GpuInfo {
+            name: "Intel(R) UHD Graphics 630".into(),
+            vendor_id: 0x8086,
+            device_id: 0x3e9b,
+            kind: "integrated".into(),
+            driver_file: file.into(),
+            shares_driver: false,
+            shares_ids: false,
+            driver_id: 0,
+            past_manifest: false,
+            driver_version: 0,
+            driver_name: String::new(),
+            driver_info: String::new(),
+        }
+    }
+
+    /// A start of a VM whose GPU's manifest a driver update moved, as Windows moves an Intel
+    /// driver's to a DriverStore directory of another hash and removes the old one: the start
+    /// finds the GPU through the new manifest of the same file name, saves it in the VM's
+    /// settings, says so once, and QEMU's loader is limited to the new one, not to the path
+    /// that is gone.
+    #[test]
+    fn a_start_finds_its_gpus_moved_driver_and_saves_it() {
+        let env = crate::testenv::Env::new("refind-gpu");
+        let store = env.root.join("DriverStore");
+        let (old, new) = (
+            store.join("iigd_dch.inf_amd64_0a1b2c3d/igvk64.json"),
+            store.join("iigd_dch.inf_amd64_9f8e7d6c/igvk64.json"),
+        );
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::write(&new, "{}").unwrap();
+        let (mut vm, windows) = vm_with_driver(&env, Some("Intel(R) UHD Graphics 630"), &old);
+        let mut said = Vec::new();
+        let new_ = new.clone();
+        refind_gpu(
+            &mut vm,
+            windows,
+            &move || vec![vec![intel(&new_)]],
+            &mut |s| said.push(s.to_string()),
+        )
+        .unwrap();
+        assert_eq!(vm.config.gpu.driver_file.as_deref(), Some(new.as_path()));
+        assert_eq!(
+            Vm::load(&vm.dir).unwrap().config.gpu.driver_file.as_deref(),
+            Some(new.as_path()),
+            "saved"
+        );
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].contains(&new.display().to_string()) && said[0].contains("is gone"),
+            "{said:?}"
+        );
+        let inv = qemu::invocation(&vm, &crate::qemu::tests::ctx(windows)).unwrap();
+        let files: Vec<&str> = (inv.env.iter())
+            .filter(|(k, _)| k == "VK_DRIVER_FILES")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(files, [new.to_string_lossy()]);
+        // The next start finds it where it is, and says nothing.
+        let mut again = Vec::new();
+        let new_ = new.clone();
+        refind_gpu(
+            &mut vm,
+            windows,
+            &move || vec![vec![intel(&new_)]],
+            &mut |s| again.push(s.to_string()),
+        )
+        .unwrap();
+        assert!(again.is_empty(), "{again:?}");
+    }
+
+    /// A start of a VM whose GPU no driver offers now ends before QEMU runs, with one plain
+    /// message that names the GPU and how to pick another, not the loader's; one whose settings
+    /// name a manifest by its path alone, which is gone, names the path. Neither changes the
+    /// settings.
+    #[test]
+    fn a_start_whose_gpu_has_no_driver_now_says_so() {
+        let env = crate::testenv::Env::new("refind-gpu-gone");
+        let old = env
+            .root
+            .join("DriverStore/iigd_dch.inf_amd64_0a1b2c3d/igvk64.json");
+        let (mut vm, windows) = vm_with_driver(&env, Some("Intel(R) UHD Graphics 630"), &old);
+        let saved = std::fs::read(vm.dir.join(crate::vm::CONFIG_FILE)).unwrap();
+        let e = refind_gpu(&mut vm, windows, &Vec::new, &mut |_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("Intel(R) UHD Graphics 630")
+                && e.contains("has no driver installed now")
+                && e.contains("reims-ctl set t --gpu"),
+            "{e}"
+        );
+        assert!(!e.contains("vkCreateInstance"), "{e}");
+        assert_eq!(
+            std::fs::read(vm.dir.join(crate::vm::CONFIG_FILE)).unwrap(),
+            saved
+        );
+        let (mut typed, _) = vm_with_driver(&env, None, &old);
+        let saved = std::fs::read(typed.dir.join(crate::vm::CONFIG_FILE)).unwrap();
+        let e = refind_gpu(
+            &mut typed,
+            windows,
+            &|| panic!("nothing to look for"),
+            &mut |_| {},
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains(&old.display().to_string()) && e.contains("no longer there"),
+            "{e}"
+        );
+        assert_eq!(
+            std::fs::read(typed.dir.join(crate::vm::CONFIG_FILE)).unwrap(),
+            saved
+        );
     }
 
     /// A stop waits for QEMU to end after `quit` about twice the longest it was measured to take
@@ -1854,6 +2340,15 @@ mod tests {
     /// A QMP server at `sock` that greets, answers every command, and records each command but
     /// qmp_capabilities.
     fn fake_qmp(sock: &Path) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        fake_qmp_answering(sock, |_| json!({}))
+    }
+
+    /// [`fake_qmp`], answering each command but qmp_capabilities with what `answer` gives for
+    /// its name.
+    fn fake_qmp_answering(
+        sock: &Path,
+        answer: impl Fn(&str) -> serde_json::Value + Send + 'static,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
         use std::io::BufRead;
         let listener = crate::os::UnixListener::bind(sock).unwrap();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1865,14 +2360,238 @@ mod tests {
                 for line in reader.lines().map_while(Result::ok) {
                     let v: serde_json::Value = serde_json::from_str(&line).unwrap();
                     let command = v["execute"].as_str().unwrap_or_default().to_string();
-                    if command != "qmp_capabilities" {
-                        record.lock().unwrap().push(command);
-                    }
-                    let _ = conn.write_all(b"{\"return\": {}}\n");
+                    let reply = if command == "qmp_capabilities" {
+                        json!({})
+                    } else {
+                        record.lock().unwrap().push(command.clone());
+                        answer(&command)
+                    };
+                    let mut bytes = serde_json::to_vec(&json!({ "return": reply })).unwrap();
+                    bytes.push(b'\n');
+                    let _ = conn.write_all(&bytes);
                 }
             }
         });
         seen
+    }
+
+    /// The file a [`FakeQemu`]'s disk writes, which `query-block` names.
+    const FULL_FILE: &str = "/vms/t/disk.qcow2";
+
+    /// A running VM for a test whose fake QMP answers as QEMU does: a test QEMU running for it,
+    /// and `status`, as `query-status` answers it, which `cont` makes `running` unless the
+    /// host's disk is still `full`. Its VM is named for `tag` and the process: where the
+    /// temporary directory's path is too long for its QMP socket, the socket is named for the VM
+    /// in the runtime directory, which the interface's tests, whose VMs are "t", ask whether
+    /// QEMU paused them.
+    struct FakeQemu {
+        vm: Vm,
+        status: std::sync::Arc<std::sync::Mutex<&'static str>>,
+        asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        qemu: std::sync::Arc<std::sync::Mutex<Option<TestQemuOf>>>,
+    }
+
+    #[cfg(unix)]
+    type TestQemuOf = std::process::Child;
+    #[cfg(windows)]
+    type TestQemuOf = TestQemu;
+
+    impl FakeQemu {
+        fn new(tag: &str, status: &'static str, full: bool) -> FakeQemu {
+            let id = std::process::id();
+            let d = std::env::temp_dir().join(format!("reims-ctl-{tag}-{id}"));
+            std::fs::create_dir_all(&d).unwrap();
+            let config = format!(
+                r#"
+                name = "{tag}-{id}"
+                profile = "q35-x86_64"
+                cpus = 2
+                memory_mib = 4096
+                disk = "disk.qcow2"
+                [q35]
+                opencore = "opencore.qcow2"
+                firmware_code = "OVMF_CODE.fd"
+                firmware_vars = "OVMF_VARS.fd"
+                "#
+            );
+            let vm = Vm {
+                dir: d,
+                config: toml::from_str(&config).unwrap(),
+            };
+            std::fs::create_dir_all(vm.qmp_socket().parent().unwrap()).unwrap();
+            let status = std::sync::Arc::new(std::sync::Mutex::new(status));
+            let qemu = std::sync::Arc::new(std::sync::Mutex::new(None::<TestQemuOf>));
+            let (now, running) = (status.clone(), qemu.clone());
+            let asked = fake_qmp_answering(&vm.qmp_socket(), move |command| {
+                let mut now = now.lock().unwrap();
+                match command {
+                    "query-status" => json!({ "running": *now == "running", "status": *now }),
+                    "query-block" => json!([
+                        { "device": "opencore", "io-status": "ok",
+                          "inserted": { "file": "/vms/t/opencore.qcow2" } },
+                        { "device": "disk",
+                          "io-status": if *now == "io-error" { "nospace" } else { "ok" },
+                          "inserted": { "file": FULL_FILE } },
+                    ]),
+                    // QEMU runs the failed writes again, which pause the VM again at once where
+                    // the disk is still full.
+                    "cont" if !full => {
+                        *now = "running";
+                        json!({})
+                    }
+                    "quit" => {
+                        if let Some(mut q) = running.lock().unwrap().take() {
+                            let _ = q.kill();
+                            let _ = q.wait();
+                        }
+                        json!({})
+                    }
+                    _ => json!({}),
+                }
+            });
+            *qemu.lock().unwrap() = Some(test_qemu(&vm.pidfile(), 30));
+            FakeQemu {
+                vm,
+                status,
+                asked,
+                qemu,
+            }
+        }
+
+        fn commands(&self) -> Vec<String> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for FakeQemu {
+        fn drop(&mut self) {
+            if let Some(mut q) = self.qemu.lock().unwrap().take() {
+                let _ = q.kill();
+                let _ = q.wait();
+            }
+            let _ = std::fs::remove_file(self.vm.qmp_socket());
+            let _ = std::fs::remove_dir_all(&self.vm.dir);
+        }
+    }
+
+    /// A VM that QEMU paused because the host's disk is full says so in its state, with the
+    /// file QEMU could not write and how to go on, as QMP answers for such a VM: `query-status`
+    /// `io-error`, and `query-block` the disk whose `io-status` is `nospace`. Once QEMU runs it
+    /// again, its state says it runs.
+    #[test]
+    fn a_vm_paused_on_a_full_host_disk_says_so() {
+        let f = FakeQemu::new("full", "io-error", false);
+        let p = pid(&f.vm);
+        let paused = state_line(&f.vm, p, disk_full(&f.vm, PAUSE_WAIT).unwrap().as_ref());
+        *f.status.lock().unwrap() = "running";
+        let resumed = state_line(&f.vm, p, disk_full(&f.vm, PAUSE_WAIT).unwrap().as_ref());
+
+        let p = p.expect("the test QEMU's pid");
+        assert_eq!(
+            paused,
+            format!(
+                "paused (pid {p}): the host's disk is full, and QEMU could not write {}. To go \
+                 on, free space on the disk that holds it, then resume the VM (reims-ctl resume \
+                 {}, or R in the interface): its guest carries on from where it stopped",
+                crate::paths::tilde(Path::new(FULL_FILE)),
+                f.vm.name()
+            )
+        );
+        assert_eq!(resumed, format!("running (pid {p})"));
+        assert_eq!(
+            f.commands(),
+            ["query-status", "query-block", "query-status"]
+        );
+    }
+
+    /// A resume of a VM QEMU paused because the host's disk is full, once there is room on it,
+    /// sends QMP's cont, watches the VM run on, and says it resumed; its state then says it runs.
+    #[test]
+    fn a_resume_resumes_a_vm_paused_on_a_full_disk() {
+        let f = FakeQemu::new("resume", "io-error", false);
+        let said = resume(&f.vm).unwrap();
+        let after = disk_full(&f.vm, PAUSE_WAIT).unwrap();
+        let commands = f.commands();
+
+        assert_eq!(
+            said,
+            format!(
+                "{}: resumed; its guest carries on from where it stopped",
+                f.vm.name()
+            )
+        );
+        assert_eq!(after, None);
+        assert_eq!(commands[..3], ["query-status", "cont", "query-status"]);
+        assert!(
+            !commands.contains(&"query-block".to_string()),
+            "{commands:?}"
+        );
+    }
+
+    /// A resume of a VM that is not paused says so, and sends no cont: one that runs, and one
+    /// that is not running at all.
+    #[test]
+    fn a_resume_of_a_vm_not_paused_says_so() {
+        let f = FakeQemu::new("unpaused", "running", false);
+        let runs = format!("{:#}", resume(&f.vm).unwrap_err());
+        let commands = f.commands();
+        if let Some(mut q) = f.qemu.lock().unwrap().take() {
+            let _ = q.kill();
+            let _ = q.wait();
+        }
+        let stopped = format!("{:#}", resume(&f.vm).unwrap_err());
+
+        let name = f.vm.name();
+        assert_eq!(runs, format!("{name} is not paused: it runs"));
+        assert_eq!(stopped, format!("{name} is not running"));
+        assert_eq!(commands, ["query-status"]);
+    }
+
+    /// A resume of a VM whose disk is still full, which QEMU pauses again at once as it runs the
+    /// failed writes again, says so and names the file QEMU could not write: never a success.
+    #[test]
+    fn a_resume_on_a_disk_still_full_says_it_paused_again() {
+        let f = FakeQemu::new("again", "io-error", true);
+        let e = format!("{:#}", resume(&f.vm).unwrap_err());
+        let commands = f.commands();
+
+        assert_eq!(
+            e,
+            format!(
+                "{} paused again: the host's disk is still full, and QEMU could not write {}. \
+                 First free space on the disk that holds it, then resume it again",
+                f.vm.name(),
+                crate::paths::tilde(Path::new(FULL_FILE))
+            )
+        );
+        assert_eq!(
+            commands,
+            ["query-status", "cont", "query-status", "query-block"]
+        );
+    }
+
+    /// A stop of a VM QEMU paused because the host's disk is full says, before it powers the VM
+    /// off, that this loses the writes QEMU holds, and names the other way out.
+    #[test]
+    fn a_stop_of_a_vm_paused_on_a_full_disk_says_what_powering_off_loses() {
+        let f = FakeQemu::new("lost", "io-error", false);
+        let mut steps = Vec::new();
+        stop(&f.vm, true, None, |s| steps.push(s.to_string())).unwrap();
+
+        assert_eq!(
+            steps,
+            [
+                format!(
+                    "paused because the host's disk is full (QEMU could not write {}): powering \
+                     it off loses the writes QEMU holds for its guest. The other way out: free \
+                     space on the disk that holds it, then reims-ctl resume {}. Powering off",
+                    crate::paths::tilde(Path::new(FULL_FILE)),
+                    f.vm.name()
+                ),
+                "powered off".to_string(),
+            ]
+        );
+        assert_eq!(f.commands(), ["query-status", "query-block", "quit"]);
     }
 
     /// A stop timeout of 0 is no limit, as an SSH port of 0 is no forward: stop asks the guest
@@ -1910,8 +2629,12 @@ mod tests {
     fn a_stop_timeout_of_0_waits_for_the_guest() {
         let d = std::env::temp_dir().join(format!("reims-ctl-stop-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        let config = r#"
-            name = "t"
+        // A name of its own: where the directory's path is too long for its QMP socket, the
+        // socket is named for the VM in the runtime directory, which the interface's tests,
+        // whose VMs are "t", ask whether QEMU paused them.
+        let config = format!(
+            r#"
+            name = "stop-{}"
             profile = "q35-x86_64"
             cpus = 2
             memory_mib = 4096
@@ -1921,10 +2644,12 @@ mod tests {
             opencore = "opencore.qcow2"
             firmware_code = "OVMF_CODE.fd"
             firmware_vars = "OVMF_VARS.fd"
-        "#;
+            "#,
+            std::process::id()
+        );
         let vm = Vm {
             dir: d.clone(),
-            config: toml::from_str(config).unwrap(),
+            config: toml::from_str(&config).unwrap(),
         };
         let qemu = || test_qemu(&vm.pidfile(), 10);
         let mut running = qemu();

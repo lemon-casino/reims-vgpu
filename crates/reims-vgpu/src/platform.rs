@@ -137,6 +137,22 @@ pub trait ApiPlatform: Platform {
         None
     }
 
+    /// The source of the guest's Shared pool's blocks on `device` where the host's hypervisor
+    /// takes no cacheable mapping of the GPU's own memory as guest memory
+    /// (`GraphicsConfig::pool_host_memory`): memory of the process's own that the GPU imports,
+    /// which the host maps into the guest as it maps the guest's RAM. `Some(Err)`, with why in
+    /// words, where the platform makes such blocks but the GPU refuses the first, which the source
+    /// imports as it is made. `None` by default, where the platform makes none: the pool's blocks
+    /// are then the process's own memory where [`Self::block_source`] gives none, and the device
+    /// refuses the host's word otherwise.
+    fn host_memory_block_source(
+        &self,
+        device: &Self::Device,
+    ) -> Option<Result<Arc<dyn crate::pool::BlockSource>, String>> {
+        let _ = device;
+        None
+    }
+
     /// What imports a pages block's view as a block the platform knows, on a platform that keeps
     /// a pin only inside a block it knows ([`ApiPlatform::PINS_IN_BLOCKS`]): a graphics device on
     /// it answers a pages block's `SURFACE_PAGES` with its view's import's own GPU address

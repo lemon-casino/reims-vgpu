@@ -145,14 +145,20 @@
 //! holds their bytes, which no import makes, so a texture over a buffer in it lies in place where
 //! the device's linear image takes the texture, as over any Shared block of rt's. A buffer in the
 //! copy's block answers the pages as its `contents`, and a pinned buffer over the pages is a range
-//! of the block, as over a dma-buf's ([`KnownBlocks`]). The copy is synced byte by byte: at each
-//! commit that uses it the bytes the CPU changed in the pages since they and the copy last agreed
-//! are written into the copy, and at each completion of a command buffer whose uses of it can
-//! write it, before its completed handlers run or a waiter returns, the bytes the GPU changed in
-//! the copy are written into the pages where the CPU did not change them since, a byte both
-//! changed keeping the CPU's. The import's deallocator runs as the copy goes, after the objects
-//! over it and every command buffer that used it are gone (`super::copied`, "Released"); rt frees
-//! the block once no buffer over it and no command buffer that used it remains. Counted
+//! of the block, as over a dma-buf's ([`KnownBlocks`]); such a pinned buffer holds the copy and
+//! syncs it as the copy's own buffer does, its GPU writes dropped where the copy's are. The copy
+//! is synced byte by byte: at each commit that uses it the bytes the CPU changed in the pages
+//! since they and the copy last agreed are written into the copy, and at each completion of a
+//! command buffer whose uses of it can write it, before its completed handlers run or a waiter
+//! returns, the bytes the GPU changed in the copy are written into the pages where the CPU did not
+//! change them since, a byte both changed keeping the CPU's. A blit syncs only the byte ranges it
+//! reads or writes, rounded out to 4 KiB chunks, up to 16 ranges a copy and command buffer; every
+//! other use syncs the whole of the copy (`super::copied`, "By the bytes a blit reaches"). A
+//! Managed buffer's `didModifyRange:` over a copy, on a GPU where rt keeps a device copy, copies
+//! the range in as it is named (`super::copied`, "Named to a device copy"). The import's
+//! deallocator runs as the copy goes, after the objects over it and every command buffer that
+//! used it are gone (`super::copied`, "Released"); rt frees the block once no buffer over it and
+//! no command buffer that used it remains. Counted
 //! ([`IMPORTS_COPIED`]), the process's first with a line; a copy whose block rt refuses is rt's
 //! refusal of the pages, counted, and nil. Pages copied as rt
 //! refused both a dma-buf of theirs and their pointer, in either order, are counted as such too
@@ -498,8 +504,6 @@ pub struct RtBuffer {
     /// The copy of host pages it lies over (`super::copied`), which a command buffer that uses it
     /// syncs; `None` for any other.
     copied: Option<Arc<super::copied::Copied>>,
-    /// Whether the buffer was placed over an existing copy by its address or mapping.
-    aliases_copy: bool,
     /// The guest's object id for it, which its release's entry in the device's history names
     /// (`super::fault`).
     named: super::fault::Named,
@@ -673,11 +677,6 @@ impl RtBuffer {
     /// The copy of host pages it lies over, where it lies over one (`super::copied`).
     pub(super) fn copied(&self) -> Option<&Arc<super::copied::Copied>> {
         self.copied.as_ref()
-    }
-
-    /// A buffer placed by a heap or made over an existing block's mapping.
-    pub(super) fn copied_alias(&self) -> bool {
-        self.in_heap || self.aliases_copy
     }
 }
 
@@ -1209,7 +1208,6 @@ fn deferred_as(
         #[cfg(unix)]
         exported: OnceLock::new(),
         copied: None,
-        aliases_copy: false,
     }))
 }
 
@@ -1339,17 +1337,17 @@ fn made(
 
 /// The buffer's handle, of rt's buffer `rt` answering `options`.
 fn buffer(device: &RtObj<RtDevice>, rt: rt::Buffer, options: u64) -> RtObj<RtBuffer> {
-    buffer_of(device, rt, options, (false, None, false), None)
+    buffer_of(device, rt, options, (false, None), None)
 }
 
 /// The buffer's handle, of rt's buffer `rt` answering `options`, placed by a heap where `in_heap`,
-/// lying over `copied` where it lies over a copy of host pages (`super::copied`). A buffer
-/// placed by address or mapping `aliases_copy`. Runs `deallocator` as it goes where given.
+/// lying over `copied` where it lies over a copy of host pages (`super::copied`), running
+/// `deallocator` as it goes where given.
 pub(super) fn buffer_of(
     device: &RtObj<RtDevice>,
     rt: rt::Buffer,
     options: u64,
-    (in_heap, copied, aliases_copy): (bool, Option<Arc<super::copied::Copied>>, bool),
+    (in_heap, copied): (bool, Option<Arc<super::copied::Copied>>),
     deallocator: Option<Slot>,
 ) -> RtObj<RtBuffer> {
     RtObj::new(RtBuffer {
@@ -1364,7 +1362,6 @@ pub(super) fn buffer_of(
         #[cfg(unix)]
         exported: OnceLock::new(),
         copied,
-        aliases_copy,
     })
 }
 
@@ -1388,7 +1385,6 @@ pub(super) fn with_export(
         deallocator: None,
         exported: OnceLock::from(exported),
         copied: None,
-        aliases_copy: false,
     })
 }
 
@@ -1438,16 +1434,11 @@ fn in_known(
     };
     let (block, offset) = known_at(device, pin, length, class, None)?;
     match device.rt().new_buffer(block.id, offset, length, zero_from) {
+        // In a copy's block, the buffer holds the copy and syncs it, as the copy's own buffer
+        // does (the module's docs, "A copy at the refusal point").
         Ok(made) => {
-            let copied = super::copied::of(block.id);
-            let aliases_copy = copied.is_some();
-            Some(Some(buffer_of(
-                device,
-                made,
-                o.answered,
-                (false, copied, aliases_copy),
-                None,
-            )))
+            let placed = (false, super::copied::of(block.id));
+            Some(Some(buffer_of(device, made, o.answered, placed, None)))
         }
         Err(error) => {
             rt_refused_create(sel, &error);
@@ -1659,7 +1650,7 @@ fn no_copy(
     if in_place {
         read_only(sel);
     }
-    let placed = (false, super::copied::of(block.id), deallocator.is_some());
+    let placed = (false, super::copied::of(block.id));
     Some(buffer_of(device, made, o.answered, placed, deallocator))
 }
 
@@ -2202,6 +2193,40 @@ fn dma_buf(
             Ok((block, skip))
         }
         Err(refusal) => Err(DmaBufNo::Rt(refusal)),
+    }
+}
+
+/// A Shared block of host memory, for a pool whose host maps only ordinary memory into its guest
+/// (reims-vgpu's `pool::HostMemoryBlocks`): rt's import of a dma-buf of `memory`'s pages
+/// ([`dma_buf`]), all of them, whose host address the device keeps for the block from `memory`'s
+/// first byte ([`HostMappings`]) until rt frees the import. `memory` goes with the import's
+/// release, after rt freed it, the block's host address forgotten first, so no CPU or GPU access
+/// outlives it. Else why rt made no block, `memory` dropped.
+#[cfg(target_os = "linux")]
+pub fn import_host_block(
+    device: &RtObj<RtDevice>,
+    memory: crate::os::RegionMemory,
+    len: u64,
+) -> Result<rt::Block, String> {
+    let at = NonNull::new(memory.base()).ok_or("the memory has no address")?;
+    let release: Released = Box::new(move |mapped, id| {
+        Box::new(move || {
+            if let Some(id) = id.get() {
+                mapped.0.lock().remove(id);
+            }
+            drop(memory);
+        })
+    });
+    match dma_buf(device, "pool block", (at, len), release) {
+        // The memory's pages start its file, so the dma-buf starts at its first byte.
+        Ok((block, 0)) => Ok(block),
+        Ok((block, skip)) => {
+            let _ = device.rt().release_block(block);
+            Err(format!(
+                "the dma-buf of the memory starts {skip} bytes before it"
+            ))
+        }
+        Err(no) => Err(no.why()),
     }
 }
 
@@ -2780,8 +2805,10 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
     }
 
     /// Of a Managed buffer, rt's, which copies the range into its device copy at the next commit;
-    /// a range past the buffer changes nothing, counted, where Metal's validation aborts. Of any
-    /// other, nothing, as Metal. In a process that records, the recorder first writes each chunk
+    /// a range past the buffer changes nothing, counted, where Metal's validation aborts. Over a
+    /// copy of host pages, on a GPU where rt keeps a device copy, the range's bytes are first
+    /// copied into the copy (`super::copied`, "Named to a device copy"). Of any other, nothing,
+    /// as Metal. In a process that records, the recorder first writes each chunk
     /// of the range whose bytes differ from those the stream last recorded
     /// ([`crate::recorder::before_modify`]).
     fn did_modify_range(&self, on: OnFault, range: NsRange) -> RaiseResult<()> {
@@ -2789,9 +2816,19 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
         crate::recorder::before_modify(&recorded_call, self, &range);
         let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
             let _ = on;
-            if self.storage_mode() == MANAGED
-                && let Err(error) = self.rt().did_modify_range(range.location, range.length)
+            if self.storage_mode() != MANAGED {
+                return Ok(());
+            }
+            // Over a copy, the bytes named are copied in before rt is told: rt fills its device
+            // copy from the copy at the next commit of any command buffer.
+            if let Some(copied) = &self.copied
+                && self.gpu_copy_apart()
             {
+                let named = range.location..range.location.saturating_add(range.length);
+                let named = named.start.min(self.byte_length())..named.end.min(self.byte_length());
+                super::copied::modified(copied, self.rt().offset(), named);
+            }
+            if let Err(error) = self.rt().did_modify_range(range.location, range.length) {
                 rt_refused("didModifyRange:", &error);
             }
             Ok(())
@@ -5537,6 +5574,140 @@ mod tests {
         }
     }
 
+    /// On the GPU the test holds: a buffer pinned in the block of an import made as a copy of
+    /// host pages (`import_known`, as a pages block's view is, with their pointer refused, or
+    /// read-only), a range of the copy's block at the pages' second page, holds the copy and syncs
+    /// it as the copy's own buffer does, at its offset in the block: a blit out of it reads the
+    /// bytes the CPU wrote into the pages before the commit, and once the command buffer completed
+    /// a blit into it is in the pages, or, where the pages are read-only and the copy's GPU writes
+    /// are dropped, the pages keep their bytes.
+    #[test]
+    fn a_buffer_pinned_in_a_copy_s_block_syncs_the_copy_on_vulkan() {
+        use crate::core::num::ToUsize as _;
+
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let on = OnFault::Return;
+        let queue = device.new_command_queue().expect("a command queue");
+        let page = device.facts().page_size;
+        let of = |length| device.new_buffer_of_length(on, length, 0);
+        let of = |length| of(length).expect("never a raise").expect("a buffer");
+        for access in [PagesAccess::Writable, PagesAccess::ReadOnly] {
+            let drops = matches!(access, PagesAccess::ReadOnly);
+            let layout = Layout::from_size_align((2 * page).to_usize(), page.to_usize());
+            let layout = layout.expect("a layout");
+            // SAFETY: the layout's size is not 0.
+            let memory = unsafe { std::alloc::alloc_zeroed(layout) };
+            assert!(!memory.is_null());
+            // SAFETY: the test's own memory, never freed.
+            unsafe { memory.write_bytes(0x11, (2 * page).to_usize()) };
+            let pages = HostPtr::from_ptr(memory);
+            POINTER_REFUSED.set(true);
+            let known = import_known(&device, "a test's view", pages, 2 * page, access, || {});
+            POINTER_REFUSED.set(false);
+            let (block, offset, at) = known.expect("an import known to the device");
+            assert!(
+                super::super::copied::of(block.id).is_some(),
+                "drops: {drops}: a copy"
+            );
+            let pin = at + page + 64;
+            let desc = BufferDesc {
+                length: 256,
+                ..pinned(pin, 0, None)
+            };
+            let made = device.new_buffer(desc).expect("never a raise");
+            let pinned = made.expect("a buffer pinned in the copy's block");
+            assert_eq!(pinned.gpu_address(), pin);
+            assert_eq!(pinned.rt().offset(), offset + page + 64);
+            assert!(
+                pinned.copied().is_some(),
+                "drops: {drops}: it holds the copy"
+            );
+            let (out, source) = (of(64), of(64));
+            // SAFETY: the Shared buffer's 64 bytes, mapped while it lives, and the test's pages,
+            // which no command buffer in flight uses.
+            unsafe {
+                source.contents().as_ptr::<u8>().write_bytes(0x77, 64);
+                (pages.wrapping_add(page + 64).as_ptr::<u8>()).write_bytes(0x22, 64);
+            }
+            let copy = |(from, to, destination_offset)| BlitCmd::CopyBufferToBuffer {
+                source_buffer: Some(from),
+                source_offset: 0,
+                destination_buffer: Some(to),
+                destination_offset,
+                size: 64,
+            };
+            let cmds = [(&pinned, &out, 0), (&source, &pinned, 128)];
+            blit_and_wait(&queue, cmds.into_iter().map(copy).collect());
+            assert_eq!(read(out.contents(), 64), [0x22; 64], "drops: {drops}");
+            let back = read(pages.wrapping_add(page + 192), 64);
+            assert_eq!(
+                back,
+                [if drops { 0x11 } else { 0x77 }; 64],
+                "drops: {drops}"
+            );
+            drop(pinned);
+            drop(device.known_blocks().forget(block.id));
+        }
+    }
+
+    /// On the GPU the test holds: a Managed buffer over a copy of host pages, its pointer refused,
+    /// whose CPU bytes `didModifyRange:` names, reads them at the next commit of any command
+    /// buffer: where rt keeps a device copy (a GPU with memory of its own), the range was copied
+    /// in as it was named, so the empty command buffer committed first, which uses no copy and
+    /// takes the range into the device copy, takes the CPU's bytes, and a later blit out of the
+    /// buffer reads them; elsewhere the blit's commit syncs the range it reads.
+    #[test]
+    fn a_managed_copy_s_named_range_reaches_the_gpu_at_any_commit_on_vulkan() {
+        use crate::core::num::ToUsize as _;
+
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let on = OnFault::Return;
+        let queue = device.new_command_queue().expect("a command queue");
+        let page = device.facts().page_size;
+        let layout = Layout::from_size_align(page.to_usize(), page.to_usize());
+        let layout = layout.expect("a layout");
+        // SAFETY: the layout's size is not 0.
+        let memory = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!memory.is_null());
+        // SAFETY: the test's own memory, never freed.
+        unsafe { memory.write_bytes(0x11, page.to_usize()) };
+        let pages = HostPtr::from_ptr(memory);
+        // SAFETY: the memory is never freed.
+        let bytes = unsafe { HostRange::new(pages, page) };
+        POINTER_REFUSED.set(true);
+        let made = device.new_buffer_over_host_memory(on, bytes, MANAGED << 4, None);
+        POINTER_REFUSED.set(false);
+        let managed = made
+            .expect("never a raise")
+            .expect("a Managed buffer over a copy");
+        assert!(managed.copied().is_some());
+        println!("rt keeps a device copy: {}", managed.gpu_copy_apart());
+        // SAFETY: the test's pages, which no command buffer in flight uses.
+        unsafe { (pages.wrapping_add(256).as_ptr::<u8>()).write_bytes(0x22, 64) };
+        assert_eq!(managed.did_modify_range(on, NsRange::new(256, 64)), Ok(()));
+        let empty = queue.command_buffer(on).expect("never a raise");
+        let empty = empty.expect("a command buffer");
+        assert_eq!(empty.commit(on), Ok(()));
+        assert_eq!(empty.wait_until_completed(on), Ok(()));
+        let out = device.new_buffer_of_length(on, 64, 0);
+        let out = out.expect("never a raise").expect("a buffer");
+        let copy = BlitCmd::CopyBufferToBuffer {
+            source_buffer: Some(&managed),
+            source_offset: 256,
+            destination_buffer: Some(&out),
+            destination_offset: 0,
+            size: 64,
+        };
+        blit_and_wait(&queue, vec![copy]);
+        assert_eq!(read(out.contents(), 64), [0x22; 64]);
+    }
+
+    /// On the GPU the test holds: copies between a texture and buffers over copies of host
+    /// pages, whose rows lie a page apart, sync the rows' bytes: the CPU's bytes of the source's
+    /// rows reach the texture, and the texture's rows reach the destination's pages, a byte the
+    /// CPU wrote just past a row kept.
     #[test]
     fn texture_blits_sync_only_the_buffer_rows_on_vulkan() -> Result<(), &'static str> {
         use crate::core::platform::types::{MtlOrigin, MtlSize};

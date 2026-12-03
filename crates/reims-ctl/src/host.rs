@@ -5,15 +5,16 @@
 //! - Linux and Windows on x86-64: [`Profile::Q35X86_64`], `q35` booted through OpenCore, with
 //!   reims-vgpu's own GPU device, on KVM on Linux and on the Windows Hypervisor Platform (WHPX)
 //!   on Windows;
-//! - an arm64 Mac, arm64 Linux and Linux on x86-64: [`Profile::VmappleArm64`], QEMU's `vmapple`
-//!   booted by Ambrosia (ambrosia.rs), with reims-vgpu's own GPU device, whose VMs reims-ctl
-//!   makes by restoring macOS from an IPSW (restore.rs): on Hypervisor.framework (HVF) on a Mac,
-//!   on KVM on arm64 Linux, and emulated by QEMU's TCG on x86-64, where an arm64 guest runs
-//!   several times slower than on an arm64 host. On Linux on x86-64 it is the second profile, an
-//!   IPSW's, and q35 the default.
+//! - an arm64 Mac, arm64 Linux, and Linux and Windows on x86-64: [`Profile::VmappleArm64`],
+//!   QEMU's `vmapple` booted by Ambrosia (ambrosia.rs), with reims-vgpu's own GPU device, whose
+//!   VMs reims-ctl makes by restoring macOS from an IPSW (restore.rs): on Hypervisor.framework
+//!   (HVF) on a Mac, on KVM on arm64 Linux, and emulated by QEMU's TCG on x86-64, where an arm64
+//!   guest runs several times slower than on an arm64 host. On x86-64 it is the second profile,
+//!   an IPSW's, and q35 the default. Of Windows we have only a contributor's report (PR 203):
+//!   macOS 27.2.1 booted to its desktop on Windows 11, on an Intel Core i7-12700H with an RTX
+//!   3060 Laptop GPU; the lab has run none there (docs/qemu.md, "arm64 guests").
 //!
-//! Any other host runs none ([`UNSUPPORTED`]). Windows on x86-64 runs no arm64 VM: its QEMU is
-//! built for x86-64 guests alone (scripts/install-ctl.sh).
+//! Any other host runs none ([`UNSUPPORTED`]).
 //!
 //! Another host or guest architecture is another profile (x86-64 guests on an Intel Mac would be
 //! `q35` on HVF, without the memfd RAM only Linux has): add it here and in `qemu.rs`.
@@ -24,7 +25,7 @@ use std::fmt;
 
 /// What reims-ctl tells a host it runs no VMs on, for a create or a start there.
 pub const UNSUPPORTED: &str = "reims-ctl runs x86-64 VMs on Linux and Windows x86-64 hosts, \
-                               and arm64 VMs on arm64 Macs, arm64 Linux and Linux on x86-64";
+                               and arm64 VMs on arm64 Macs, arm64 Linux, and x86-64 Linux and Windows";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Os {
@@ -155,8 +156,7 @@ pub enum Profile {
 impl Profile {
     pub fn supported_on(host: Host) -> &'static [Profile] {
         match (host.os, host.arch) {
-            (Os::Linux, Arch::X86_64) => &[Profile::Q35X86_64, Profile::VmappleArm64],
-            (Os::Windows, Arch::X86_64) => &[Profile::Q35X86_64],
+            (Os::Linux | Os::Windows, Arch::X86_64) => &[Profile::Q35X86_64, Profile::VmappleArm64],
             (Os::Mac | Os::Linux, Arch::Aarch64) => &[Profile::VmappleArm64],
             _ => &[],
         }
@@ -187,6 +187,7 @@ impl Profile {
         match self {
             Profile::Q35X86_64 if cfg!(windows) => "qemu-system-x86_64.exe",
             Profile::Q35X86_64 => "qemu-system-x86_64",
+            Profile::VmappleArm64 if cfg!(windows) => "qemu-system-aarch64.exe",
             Profile::VmappleArm64 => "qemu-system-aarch64",
         }
     }
@@ -230,10 +231,10 @@ impl Profile {
 
     /// Whether QEMU takes all of the guest's RAM from the host as it starts, so a host short of
     /// memory ends a start: the x86-64 machine's memfd is allocated whole on Linux (`prealloc`,
-    /// [`crate::qemu`]'s module doc), and its section committed whole on Windows. The arm64
-    /// machine's memfd is allocated as the guest touches it.
+    /// [`crate::qemu`]'s module doc), and either machine's section committed whole on Windows.
+    /// The arm64 machine's memfd is allocated as the guest touches it.
     pub fn ram_whole_at_start(self, host: Host) -> bool {
-        self == Profile::Q35X86_64 && (self.memfd_ram(host) || self.section_ram(host))
+        self.section_ram(host) || (self == Profile::Q35X86_64 && self.memfd_ram(host))
     }
 
     /// Whether a Vulkan GPU can be chosen: the library runs on the host's Vulkan GPUs on Linux
@@ -307,7 +308,14 @@ mod tests {
         assert_eq!(arm.accel_arg(arm_linux), "kvm");
         assert!(arm.memfd_ram(arm_linux) && arm.gpu_choice(arm_linux));
         assert!(arm.describe(arm_linux).ends_with("KVM)"));
-        assert_eq!(arm.qemu_binary(), "qemu-system-aarch64");
+        assert_eq!(
+            arm.qemu_binary(),
+            if cfg!(windows) {
+                "qemu-system-aarch64.exe"
+            } else {
+                "qemu-system-aarch64"
+            }
+        );
         for (os, arch) in [
             (Os::Mac, Arch::X86_64),
             (Os::Windows, Arch::Aarch64),
@@ -317,8 +325,8 @@ mod tests {
         }
     }
 
-    /// Windows on x86-64 runs x86-64 guests on WHPX, in RAM of a shared section rather than a
-    /// memfd, with a Vulkan GPU to choose.
+    /// Windows on x86-64 runs x86-64 guests on WHPX and arm64 guests under TCG, each in RAM of a
+    /// shared section rather than a memfd, with a Vulkan GPU to choose.
     #[test]
     fn windows_on_x86_64_runs_vms_on_whpx() {
         let windows = Host {
@@ -326,12 +334,20 @@ mod tests {
             arch: Arch::X86_64,
         };
         let q35 = Profile::Q35X86_64;
-        assert_eq!(Profile::supported_on(windows), [q35]);
+        let arm = Profile::VmappleArm64;
+        assert_eq!(Profile::supported_on(windows), [q35, arm]);
+        assert_eq!(windows.default_profile(), Some(q35));
         assert_eq!(q35.accel(windows), "whpx");
         assert!(q35.section_ram(windows) && !q35.memfd_ram(windows));
         assert!(q35.ram_whole_at_start(windows));
         assert!(q35.gpu_choice(windows));
         assert!(q35.describe(windows).ends_with("WHPX)"));
+        assert_eq!(arm.accel(windows), "tcg");
+        assert_eq!(arm.accel_arg(windows), "tcg,thread=multi");
+        assert!(arm.section_ram(windows) && !arm.memfd_ram(windows));
+        assert!(arm.ram_whole_at_start(windows));
+        assert!(arm.gpu_choice(windows));
+        assert!(arm.describe(windows).ends_with("emulated by TCG)"));
         assert_eq!(windows.to_string(), "Windows on x86-64");
     }
 

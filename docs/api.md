@@ -56,12 +56,13 @@ Every struct the host fills in, and every struct the library hands out, starts w
     zero, and is `RVG_ERR_UNSUPPORTED` otherwise. A host built against a newer header then works
     with an older library as long as it leaves the new fields at zero.
   - `RvgWindowConfig` and `RvgWindowCallbacks` are at their first version.
-    `RvgGraphicsDeviceConfig` is at its fifth: the second added `guest_arch`, and a host built
+    `RvgGraphicsDeviceConfig` is at its sixth: the second added `guest_arch`, and a host built
     before it, whose `struct_size` ends before that field, serves an x86-64 guest; the third added
     `doorbell_pages`, and a host built before it maps no doorbell pages; the fourth added
     `display_count` and `display_windows`, and a host built before it makes a device of one
     display; the fifth added `pool_physical_address` and `pool_physical_length`, and a host built
-    before it has no pool. `RvgGraphicsCallbacks` is at its fifth: the second added
+    before it has no pool; the sixth added `pool_host_memory`, and a host built before it has a
+    pool of the GPU's own memory. `RvgGraphicsCallbacks` is at its fifth: the second added
     `route_doorbell`, and a host built before it routes no doorbell; the third added
     `route_doorbell_page`, and a host built before it routes none on a doorbell page; the fourth
     added `cursor_glyph_at`, `cursor_show_at` and `cursor_move_at`, and a host built before it is
@@ -84,11 +85,11 @@ unknown status as a failure.
 | value | name | when |
 |---|---|---|
 | 0 | `RVG_OK` | |
-| 1 | `RVG_ERR_INVALID_ARGUMENT` | a NULL handle, config or out-pointer where one is needed; a `struct_size` too small; a refused memory file; a `guest_arch` that is none of `RVG_GUEST_ARCH_*`; a `doorbell_pages` other than 0 or 1; a `display_count` past `RVG_GRAPHICS_DISPLAYS_MAX`, or `display_windows` not given exactly where `window` is (one for each display from 1), or holding NULL; a pool range not in whole 2 MiB, past the address space, overlapping the memory map, or given without `pool_add` and `pool_remove`; a doorbell that is not open, or a second one; `read_display`'s destination missing or too short; `read_display_at`'s display at or past the device's count; a pool call on a device without a pool, an address the device asked no add at, a second `pool_added` of one piece, or a `pool_grow` of 0 bytes |
+| 1 | `RVG_ERR_INVALID_ARGUMENT` | a NULL handle, config or out-pointer where one is needed; a `struct_size` too small; a refused memory file; a `guest_arch` that is none of `RVG_GUEST_ARCH_*`; a `doorbell_pages` other than 0 or 1; a `display_count` past `RVG_GRAPHICS_DISPLAYS_MAX`, or `display_windows` not given exactly where `window` is (one for each display from 1), or holding NULL; a pool range not in whole 2 MiB, past the address space, overlapping the memory map, or given without `pool_add` and `pool_remove`; a `pool_host_memory` other than 0 or 1, or 1 with a pool on a platform that makes no pool blocks of host memory (macOS, Windows); a doorbell that is not open, or a second one; `read_display`'s destination missing or too short; `read_display_at`'s display at or past the device's count; a pool call on a device without a pool, an address the device asked no add at, a second `pool_added` of one piece, or a `pool_grow` of 0 bytes |
 | 2 | `RVG_ERR_UNSUPPORTED` | a larger `struct_size` with non-zero bytes the library does not know |
 | 3 | `RVG_ERR_METAL` | the platform refused the display's texture or its draw (`rvg_graphics_device_read_display`) |
 | 4 | `RVG_ERR_GPU` | the call's GPU work ended with an error |
-| 5 | `RVG_ERR_HOST_RESOURCES` | the host refused the device's region (its memory), a pipe or a thread, or has no GPU device the library can use: none, or one its Vulkan driver refused |
+| 5 | `RVG_ERR_HOST_RESOURCES` | the host refused the device's region (its memory), a pipe or a thread, or has no GPU device the library can use: none, or one its Vulkan driver refused; or, with `pool_host_memory` 1 and a pool, the GPU refused host memory as a dma-buf (NVIDIA's driver, or a Linux host without udmabuf) |
 
 `rvg_graphics_device_create` reads, in order, the config, its callbacks, its window config and the
 window's callbacks, each display window's config and callbacks from display 1 on (where the
@@ -236,6 +237,23 @@ thread of the library's. QEMU calls it, under the BQL, when its device's `x-writ
 is set to true over QMP, which `reims-ctl report` does on a running VM before it zips QEMU's log, so
 the zip has the counts as of the report.
 
+### The window's lines
+
+Each display's window writes one line on stderr, in one write, once it is known whether it shows
+(`reims-vgpu-window`'s `told`):
+- `reims-vgpu: window shown: display <n>` at its first frame presented. On Wayland a window is
+  mapped only once a frame is presented to it, so a window without this line never appeared;
+- `reims-vgpu: no window: display <n>'s window stays empty: <why>` where it draws no more before
+  a frame: its swapchain was not made, or ended again and again, or the GPU's device was lost.
+
+And on Linux, where the GPU presents to none of the session's window systems (the Wayland
+compositor, and the X server where it does not present to the compositor), no window opens, and
+the process writes `reims-vgpu: no window: this GPU cannot show a window on this desktop: ...`
+once (`reims-vgpu-window`'s `winsys`). The windows otherwise open through a window system the
+GPU presents to: Wayland where it presents to the compositor, else X11. These lines are written
+whatever `REIMS_VGPU_LOG` says. reims-ctl's start reads them from QEMU's log, and says a VM's
+window is open only after the first.
+
 ### The guest's Shared pool
 
 A host names the guest physical addresses it can give the guest's Shared pool
@@ -256,7 +274,25 @@ addresses it was given and the heaps' total once, at its creation; a device with
 it was given no addresses, its GPU answers no heap or a Windows host has an arm64 guest, logs one
 warning there instead, which says why (`pool: the guest has no Shared pool: ...`).
 `rvg_graphics_device_pool_range` answers the range it took, 0 and 0 for none, and the host reserves
-that before the guest's firmware runs. The host then maps
+that before the guest's firmware runs. `pool_host_memory` is a fact of the host's, which the host
+finds by asking its hypervisor and sets from nothing else (no option or setting of the VM's): 1
+where the hypervisor takes no cacheable mapping of the GPU's own memory as guest memory. Each of the
+device's pool blocks is then ordinary memory of the library's own, on Linux a memfd it maps shared,
+which the GPU imports as a dma-buf, and which `pool_add` hands the host to map as it maps the
+guest's RAM. Linux's KVM on arm64 is such a hypervisor where the VM does not answer
+`KVM_CAP_ARM_CACHEABLE_PFNMAP_SUPPORTED`: it takes a cacheable `VM_PFNMAP` mapping, as a GPU
+driver's mapping of its own memory is, as a memory slot only where the CPU has stage-2 forced
+write-back and `CACHE_DIC`, and refuses it elsewhere (an M1 Pro under Fedora Asahi Remix 45,
+measured 2026-11-24 by the contributor who built this form), and QEMU sets 1 there alone; HVF, TCG,
+WHPX and KVM on x86-64 never do. The device's start imports one such block and gives it back: where
+the GPU refuses host memory as a dma-buf (NVIDIA's driver, by the runtime's rule for dma-bufs, or a
+Linux host without udmabuf), the create refuses with `RVG_ERR_HOST_RESOURCES` and one warning
+(`pool: the host's hypervisor maps no cached GPU memory into the guest, and the GPU refused host
+memory in its place (...)`), and never maps the GPU's own memory, which the hypervisor would
+refuse; on macOS and Windows, which make no such blocks, it refuses the 1 with
+`RVG_ERR_INVALID_ARGUMENT`. The start line names the form the pool's blocks took (`...; its blocks
+are the GPU's own memory`, or `host memory the GPU imports as dma-bufs, ...`), and each take of host
+memory refused later is counted (`pool-host-memory-refused`). The host then maps
 the device's blocks there as the pool grows
 (`pool_add`, answered by `rvg_graphics_device_pool_added`) and unmaps them as the device gives them
 back to its block source (`pool_remove`, answered by `rvg_graphics_device_pool_removed`). The device

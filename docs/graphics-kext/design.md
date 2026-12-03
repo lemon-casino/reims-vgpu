@@ -1934,7 +1934,18 @@ Stages:
     messages over a virtio device of their own; ours carry them over the
     device's rings, and `reims_vgpu_video::paravirt` reads and writes them
     on the host.
-    - **The guest's side is the arm64e kext's.** Where the guest took
+    - **The guest's side is the arm64e kext's.** The x86-64 kext carries
+      the same service, from macOS 14 (`rgfxVtServesRelease`), as x86-64
+      macOS 26's VideoToolbox carries the same support, but the host lists
+      an x86-64 guest no decoder or encoder (`vt_lists` in `graphics.rs`), so
+      it publishes none and its hardware video stays item 16's: with the
+      service open, that VideoToolbox took H.264's and HEVC's sessions and
+      HEIC's tiles off AppleGVA where the host listed them, dropped AppleGVA's
+      H.264 decoder and encoder where it listed AV1 and VP9 alone, and failed
+      every paravirtual session's samples −19092 (**measured**, x86-64 macOS
+      26.7.2 on an RTX 3090 and a Radeon 780M, 2026-12-02;
+      [devices.md](../video/devices.md), "VideoToolbox's paravirtual path on
+      x86-64 guests"). Where the guest took
       `RGFX_FEATURE_VT_MESSAGES` and the caps list a decoder, display 0's
       framebuffer publishes a service of that class (`RgfxVtService.hpp`),
       whose user client answers
@@ -3536,13 +3547,44 @@ stage 2.
 | 0x105 | `POINTER_MOTION` | dx i32, dy i32 (right, down), wheel i32 (notches up), buttons u32 (`RGFX_POINTER_BUTTON_*`, held after it); only to a guest that took `POINTER_MOTION` |
 | 0x106 | `SCROLL` | notches_up i32, notches_right i32, fine_up i32, fine_right i32 (1/256 point); only to a guest whose `SCROLL_DEVICES` named its wheel ("Scrolling") |
 
-**Display.** The modes offered are the host window's size, its width rounded
-down to a multiple of 16 pixels and its height to even, and its screen's
-refresh rate (the guest runs at the host screen's rate). 16 BGRA8 pixels are a
-64-byte line of the GPU's memory: a guest surface of the mode's width over the
-guest's RAM, as the desktop's are, starts and ends each row on a line, which
-Intel's Vulkan driver needs to draw it in place (the window crate's
-`geometry`). The host presents the
+**Display.** The first mode offered, which the guest prefers, is the host
+window's size, its width rounded down to a multiple of 16 pixels and its height
+to even, at its screen's refresh rate (the guest runs at the host screen's
+rate). 16 BGRA8 pixels are a 64-byte line of the GPU's memory: a guest surface
+of the mode's width over the guest's RAM, as the desktop's are, starts and ends
+each row on a line, which Intel's Vulkan driver needs to draw it in place (the
+window crate's `geometry`). After it come the smaller modes of its ratio at a
+Mac's steps, at the same rate: 7/8, 47/60, 3/4, 2/3, 1/2 and 3/8 of its width,
+rounded down to a multiple of 16, each with the first mode's ratio of that
+width rounded down to even, none below 800 × 600, and only those whose scanout
+fits the display's room, at most eight modes in all
+(`crates/reims-vgpu-graphics/src/display.rs`, `offered_modes`). Four of the
+steps, 7/8, 3/4, 1/2 and 3/8, are those of the modes of its own ratio a Mac's
+built-in panel lists below its native one: CoreGraphics lists a MacBook Pro
+16-inch's (2019, macOS 26.7.1) 3072 × 1920 panel at 2688 × 1680,
+2304 × 1440, 1536 × 960, 1440 × 900, 1280 × 800 and 1152 × 720 below it,
+beside a 1650 × 1050 of another ratio, and 800 × 600 is the smallest it takes
+for the desktop (840 × 524 and 640 × 480 not; measured 2026-12-02). Its 15/32
+and 5/12 are left out as near twins of 1/2. The other two, 47/60 and 2/3, are
+the steps of the 3008 × 1692 and 2560 × 1440 a Mac lists for an external
+3840 × 2160 screen, taken from a user's report and from what is known of that
+list, not read on a Mac of ours. A 3840 × 2160 window is offered 3360 × 1890,
+3008 × 1692, 2880 × 1620, 2560 × 1440, 1920 × 1080 and 1440 × 810 after its
+own. The display
+record's mode count is the mode records that follow it. The guest is told the
+first mode's changes (`DISPLAY_CHANGED`), which the smaller modes follow; the
+kexts name the first mode the display's native and default one, and its EDID
+and attributes keep the first mode's size at every mode, so the display is as
+dense at a smaller mode. At a smaller mode the window keeps its size, and its
+draw scales the frame to fill it: the host draws what the display shows by
+one rule, a copy where the frame (the scanout, or a presented surface) is the
+size of its place in the window, and otherwise a draw of the display's present
+shaders that samples it over the place, filtering linearly; the scanout is
+sampled through a texture over its pixels in the pages' import below, in
+place. A mode whose height is less than two rows from the window's ratio fills
+the window, and the pointer maps through the image as at any mode
+(`reims-vgpu`'s `graphics/sink.rs`, "Sizes"; the window crate's `geometry`).
+At the first mode the draw is the copy it was. The host presents the
 scanout buffer to the display's window at each refresh while the window shows
 no presented surface, with no dirty log: the scanout shows only at boot and in
 recovery, where its full cost is paid for the simpler design (owner,
@@ -3861,12 +3903,13 @@ no layout changes and `VERSION` stays 2. An id at or past the count is
 refused `NO_DISPLAY` (a `DISPLAY_COLOR` dropped and logged, as now). Each
 display has its own:
 - **scanout**, in a room of its own (below);
-- **mode**: the one mode today's rule ("Display", above) gives, from its own
-  window: the window's pixels, the width rounded down to a multiple of 16 and
-  the height to even, at the refresh rate of the window's screen, with that
-  screen's scale where the guest took `DISPLAY_SCALE`. A resize of window i, or
-  its move to a screen of another scale, sends `DISPLAY_CHANGED` of display i.
-  Without windows every display offers 1920 × 1080 at 60 Hz;
+- **modes**: those today's rule ("Display", above) gives, from its own
+  window: first the window's pixels, the width rounded down to a multiple of 16
+  and the height to even, at the refresh rate of the window's screen, with that
+  screen's scale where the guest took `DISPLAY_SCALE`, then its smaller modes.
+  A resize of window i, or its move to a screen of another scale, sends
+  `DISPLAY_CHANGED` of display i. Without windows every display offers
+  1920 × 1080 at 60 Hz first;
 - **`VBLANK`s**, while the guest has them on for it, at each refresh of its
   window's screen, stamped on a grid of its own and counted from 0 at a reset;
   one dropped for want of room counts as `vblank-dropped`, as now;
@@ -3897,9 +3940,10 @@ whose last 160 MiB is WindowServer's reserve ("WindowServer's reserve", above).
 On a device of more than one display the host offers each display only modes
 whose rows, `width × 4` bytes rounded up to `RGFX_SCANOUT_STRIDE_ALIGN` (256,
 the kexts' and the option ROM's row alignment), fit its room `height` times:
-a window too large for its room is offered the largest mode of the window's
-ratio that fits, in the same steps of 16 and 2, which the window draws as it
-draws any mode of other pixels (the window crate's `geometry`). So four
+a window too large for its room is offered first the largest mode of the
+window's ratio that fits, in the same steps of 16 and 2, which the window draws
+as it draws any mode of other pixels (the window crate's `geometry`), and its
+smaller modes follow that one. So four
 displays take up to 3840 × 2160 each (31.6 MiB of 32), and two up to
 5120 × 2880 each (56.3 MiB of 64). With one display the host offers what it
 offers today. The option ROM and Ambrosia's module scan out display 0 at
@@ -4018,8 +4062,10 @@ pixels of its mode, and the buttons held):
   no click or release is held or lost. The device logs, at debug, how long
   each crossing took the guest.
 - **The x86-64 kext.** On the event, display 0's framebuffer takes the
-  display's mode and its rectangle in WindowServer's global space (its
-  framebuffer's `getBoundingRect`, the bounds WindowServer gave it), places the
+  display's mode and its rectangle in WindowServer's global space (the
+  second of the two rectangles its framebuffer's `getBoundingRect` points
+  to, the one IOHIDSystem keeps as the display's desktop rectangle:
+  `RgfxDisplayBounds.hpp`), places the
   pixel in that rectangle, scaled from the mode's pixels to the rectangle's
   size, and on a thread call posts IOHIDSystem's own move there:
   `IOHIDSystem::extPostEvent` with `kIOHIDSetCursorPosition`, a mouse-moved,
@@ -4150,9 +4196,11 @@ pixels of its mode, and the buttons held):
   - **The guest's arrangement.** The x86-64 kext, where it took
     `DISPLAY_BOUNDS`, `POINTER_OVER` and `MULTI_DISPLAY`, posts
     `DISPLAY_BOUNDS` (9, `RgfxDisplayBounds`) with each driven display's
-    rectangle in WindowServer's global space (its framebuffer's
-    `getBoundingRect`, which is the display's `CGDisplayBounds`, as lane
-    ptrcross measured), after each move of the cursor, for each display
+    rectangle in WindowServer's global space (the second rectangle its
+    framebuffer's `getBoundingRect` points to, the display's
+    `CGDisplayBounds` in points: at 1x as lane ptrcross measured, and on a
+    HiDPI display as the crossing below measured), after each move of the
+    cursor, for each display
     whose rectangle differs from the one last told (`RgfxDisplayBounds.hpp`,
     `ReimsGraphics::tellBounds`), and forgets them at each start. So a
     rearrangement reaches the host with the cursor's next move. The arm64e
@@ -4397,8 +4445,21 @@ it.
     does the tablet after it. From a process, `IOHIDSetMouseLocation` and
     `IOHIDPostEvent` are refused (`kIOReturnNotPermitted`, the HID control
     check) and `CGEventPost` is dropped; `CGWarpMouseCursorPosition` moves the
-    cursor. Each framebuffer's `getBoundingRect` equals its display's
-    `CGDisplayBounds` (0, 0 to 1920, 1080 and 1920, 0 to 3840, 1080).
+    cursor. At 1x each framebuffer's `getBoundingRect` rectangle equals its
+    display's `CGDisplayBounds` (0, 0 to 1920, 1080 and 1920, 0 to 3840,
+    1080). The kexts read the second rectangle, the one IOHIDSystem keeps
+    as the display's desktop rectangle (`RgfxDisplayBounds.hpp`), which is
+    in points on a HiDPI display too: on x86-64 26.7.2 with display 0 HiDPI
+    (2176 × 1638 pixels, 1088 × 819 points at 0, 0) and display 1 at 1x
+    (2176 × 1638 at 1088, 0), the host's pointer over display 0's pixel
+    (2125, 819) moved the cursor to (1062, 409) of the desktop and over
+    display 1's (544, 819) to (1632, 819), and the cursor was on the
+    display under the host's pointer at each of six reads, two rounds
+    across and back; 15.8.2 moved it to the same points, and 11.7.11 to
+    the points under its own reads, (2130, 620) of display 0 to (1065,
+    310), six reads of six on each (**measured** 2026-12-02 on a Radeon
+    780M, KWin at a scale of 2.1, potluck jobs m3-max-77828, m3-max-77845
+    and m3-max-77851).
     IOHIDSystem's class lives in IOHIDFamily on those releases: a kext naming
     `com.apple.iokit.IOHIDSystem` as a library is not injected
     (m3-max-34528), one naming `com.apple.iokit.IOHIDFamily` is.

@@ -15,6 +15,7 @@ use crate::create::{self, DiskSource, ImportMode, Spec};
 use crate::form::{self, Field, Form, opts};
 use crate::gpu::GpuInfo;
 use crate::host::{Host, Os, Profile};
+use crate::runtime::StartWindow;
 use crate::update::Channel;
 use crate::vm::{DiskController, Graphics, Registry, Vm, format_mib, parse_size_mib};
 use crate::{disks, install, logs, opencore, paths, reims_util, runtime, update, usb};
@@ -31,7 +32,7 @@ use ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -113,6 +114,9 @@ struct VmRow {
     dir: PathBuf,
     vm: Result<Vm, String>,
     pid: Option<i32>,
+    /// Whether QEMU has paused the running VM because the host's disk is full, as its QMP
+    /// socket last answered (`probe_paused`).
+    paused: Option<runtime::DiskFull>,
 }
 
 /// A VM's state as a status line states it: the VM, and its QEMU's pid, or None where it is
@@ -154,6 +158,9 @@ enum Msg {
     /// Apple's catalog of IPSWs, read as the interface starts on an arm64 host, and as the first
     /// arm64 VM's form opens on another (ask_ipsws).
     Ipsws(Result<Vec<reims_restore::catalog::Entry>, String>),
+    /// Whether QEMU has paused a running VM, by its name and QEMU's pid, because the host's disk
+    /// is full, as its QMP socket answered, or why it did not answer (probe_paused).
+    Paused(String, i32, Result<Option<runtime::DiskFull>, String>),
 }
 
 enum Overlay {
@@ -241,6 +248,7 @@ enum VmCommand {
     Start,
     View,
     Stop,
+    Resume,
     PowerOff,
     Edit,
     Usb,
@@ -255,10 +263,11 @@ enum VmCommand {
 
 impl VmCommand {
     /// Each with its key, in the menu's order.
-    const ALL: [(VmCommand, char); 13] = [
+    const ALL: [(VmCommand, char); 14] = [
         (VmCommand::Start, 's'),
         (VmCommand::View, 'v'),
         (VmCommand::Stop, 'x'),
+        (VmCommand::Resume, 'R'),
         (VmCommand::PowerOff, 'K'),
         (VmCommand::Edit, 'e'),
         (VmCommand::Usb, 'p'),
@@ -299,6 +308,8 @@ struct App {
     /// says the state again once it is another (`restate`).
     stated: Option<Stated>,
     activity: BTreeMap<String, String>,
+    /// The VMs whose QMP socket a thread is asking whether QEMU paused them (probe_paused).
+    probing: BTreeSet<String>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     gpus: Option<Vec<GpuInfo>>,
@@ -349,6 +360,7 @@ impl App {
             status: None,
             stated: None,
             activity: BTreeMap::new(),
+            probing: BTreeSet::new(),
             tx,
             rx,
             gpus: None,
@@ -482,20 +494,29 @@ impl App {
     fn reload(&mut self) -> Result<()> {
         let reg = Registry::load()?;
         let selected = self.selected_name();
-        self.rows = reg
+        let rows = reg
             .vms
             .iter()
             .map(|e| {
                 let vm = Vm::load(&e.dir).map_err(|err| format!("{err:#}"));
                 let pid = vm.as_ref().ok().and_then(runtime::pid);
+                // As the last answer had it, while the same QEMU runs.
+                let paused = self
+                    .rows
+                    .iter()
+                    .find(|r| r.name == e.name && pid.is_some() && r.pid == pid)
+                    .and_then(|r| r.paused.clone());
                 VmRow {
                     name: e.name.clone(),
                     dir: e.dir.clone(),
                     vm,
                     pid,
+                    paused,
                 }
             })
             .collect();
+        self.rows = rows;
+        self.probe_paused();
         let idx = selected.and_then(|n| self.rows.iter().position(|r| r.name == n));
         self.table.select(match (idx, self.rows.is_empty()) {
             (_, true) => None,
@@ -510,8 +531,13 @@ impl App {
 
     fn refresh_state(&mut self) {
         for r in &mut self.rows {
-            r.pid = r.vm.as_ref().ok().and_then(runtime::pid);
+            let pid = r.vm.as_ref().ok().and_then(runtime::pid);
+            if pid != r.pid {
+                r.paused = None;
+            }
+            r.pid = pid;
         }
+        self.probe_paused();
         self.restate();
         // Devices plugged in or out show as they are.
         if let Some(Overlay::Usb { devices, .. }) = &mut self.overlay {
@@ -521,6 +547,27 @@ impl App {
             *found = disks::host_disks();
         }
         self.last_state = Instant::now();
+    }
+
+    /// Asks each running VM's QMP socket, on a thread of its own, whether QEMU has paused it
+    /// because the host's disk is full (Msg::Paused): one ask at a time for a VM, and one whose
+    /// socket does not answer, as while another program's client is connected to it (qmp.rs),
+    /// keeps what it last answered.
+    fn probe_paused(&mut self) {
+        for r in &self.rows {
+            let (Ok(vm), Some(pid)) = (&r.vm, r.pid) else {
+                continue;
+            };
+            if !self.probing.insert(r.name.clone()) {
+                continue;
+            }
+            let (vm, name, tx) = (vm.clone(), r.name.clone(), self.tx.clone());
+            std::thread::spawn(move || {
+                let answer =
+                    runtime::disk_full(&vm, runtime::PAUSE_WAIT).map_err(|e| format!("{e:#}"));
+                let _ = tx.send(Msg::Paused(name, pid, answer));
+            });
+        }
     }
 
     fn selected_name(&self) -> Option<String> {
@@ -664,6 +711,17 @@ impl App {
 
     fn message(&mut self, m: Msg) {
         match m {
+            Msg::Paused(vm, pid, answer) => {
+                self.probing.remove(&vm);
+                if let Ok(full) = answer
+                    && let Some(r) = self
+                        .rows
+                        .iter_mut()
+                        .find(|r| r.name == vm && r.pid == Some(pid))
+                {
+                    r.paused = full;
+                }
+            }
             Msg::Progress(vm, id, s) => {
                 self.say(&format!("{vm}: {s}"), Level::Info);
                 if let Some(Overlay::Form(_, f)) = &mut self.overlay
@@ -1100,6 +1158,7 @@ impl App {
             VmCommand::Start => self.start(),
             VmCommand::View => self.view_screen(),
             VmCommand::Stop => self.stop(false),
+            VmCommand::Resume => self.resume(),
             VmCommand::PowerOff => self.ask_force_stop(),
             VmCommand::Edit => self.open_edit(),
             VmCommand::Usb => self.open_usb(),
@@ -1199,7 +1258,7 @@ impl App {
             let mut said = Vec::new();
             let warned = runtime::prepare(&mut vm, &mut |s| said.push(s.to_string()));
             let started = runtime::start(&vm, host, p)?;
-            let mut s = started_line(vm.name(), started.pid, started.window);
+            let mut s = started_line(vm.name(), started.pid, &started.window);
             for n in said.iter().chain(&warned).chain(&started.note) {
                 s.push_str("; ");
                 s.push_str(n);
@@ -1224,6 +1283,16 @@ impl App {
             runtime::stop(&vm, force, timeout, |s| p(s))?;
             let s = format!("{}: stopped", vm.name());
             Ok(Said::stating(s, vm.name(), None))
+        });
+    }
+
+    /// Resumes the VM QEMU paused because the host's disk is full (runtime::resume), which
+    /// says why where it does not.
+    fn resume(&mut self) {
+        let Some(vm) = self.selected_vm() else { return };
+        self.spawn(&vm.config.name.clone(), "resuming", move |_| {
+            let s = runtime::resume(&vm)?;
+            Ok(Said::stating(s, vm.name(), runtime::pid(&vm)))
         });
     }
 
@@ -2448,6 +2517,9 @@ impl App {
                 let (state, style) = match (self.activity.get(&r.name), r.pid, &r.vm) {
                     (Some(a), _, _) => (a.clone(), Style::new().fg(Color::Yellow)),
                     (None, _, Err(_)) => ("broken".into(), Style::new().fg(Color::Red)),
+                    (None, Some(_), _) if r.paused.is_some() => {
+                        ("paused: disk full".into(), Style::new().fg(Color::Red))
+                    }
                     (None, Some(_), _) => ("running".into(), Style::new().fg(Color::Green)),
                     (None, None, _) => ("stopped".into(), Style::new().dim()),
                 };
@@ -2519,7 +2591,7 @@ impl App {
                     Line::from(format!("directory {}", paths::tilde(&r.dir))),
                 ],
                 Ok(vm) => {
-                    let mut lines: Vec<Line> = describe(vm, self.host)
+                    let mut lines: Vec<Line> = describe(vm, self.host, r.paused.as_ref())
                         .into_iter()
                         .map(|(k, v)| {
                             Line::from(vec![
@@ -2623,6 +2695,7 @@ fn vm_menu(row: &VmRow, all: bool, host: Host) -> Vec<(VmCommand, &'static str)>
                 VmCommand::Start => ("Start", !running),
                 VmCommand::View => ("View screen in terminal", running),
                 VmCommand::Stop => ("Stop", running),
+                VmCommand::Resume => ("Resume", running && row.paused.is_some()),
                 VmCommand::PowerOff => ("Power off…", running),
                 VmCommand::Edit => ("Edit settings…", true),
                 VmCommand::Usb => (
@@ -2910,16 +2983,25 @@ fn ssh_port_field(f: &Form) -> Result<Option<u16>> {
 }
 
 /// The line a start from this interface ends with: QEMU's pid, and that the VM's window is open
-/// where the start opened one ([`runtime::Started::window`]); else that it runs without one, as
-/// on a host where no window can open, and the key that shows its screen in this terminal.
-fn started_line(name: &str, pid: i32, window: bool) -> String {
-    if window {
-        format!("{name}: running (pid {pid}); its window is open")
-    } else {
-        format!(
-            "{name}: running (pid {pid}) without a window; {} shows its screen in this terminal",
-            VmCommand::View.key()
-        )
+/// once it shows the VM's screen ([`runtime::Started::window`]); else that it runs without one, as
+/// on a host where no window can open, with why where reims-vgpu said (as for a GPU that presents
+/// to no window system of the desktop), or that its window has not shown yet, and the key that
+/// shows its screen in this terminal.
+fn started_line(name: &str, pid: i32, window: &StartWindow) -> String {
+    let view = VmCommand::View.key();
+    match window {
+        StartWindow::Open => format!("{name}: running (pid {pid}); its window is open"),
+        StartWindow::None(None) => format!(
+            "{name}: running (pid {pid}) without a window; {view} shows its screen in this terminal"
+        ),
+        StartWindow::None(Some(why)) => format!(
+            "{name}: running (pid {pid}) without a window ({why}); {view} shows its screen in this \
+             terminal"
+        ),
+        StartWindow::NotShown => format!(
+            "{name}: running (pid {pid}); its window has not shown yet; {view} shows its screen in \
+             this terminal"
+        ),
     }
 }
 
@@ -3038,6 +3120,9 @@ of its own. A VM runs reims-vgpu's own GPU device unless its settings choose ano
   s           start it
   x           stop it: the guest is asked to shut down, and powered off if it has not
               when its shutdown timeout ends (edit e to change it)
+  R           resume it, where QEMU paused it because this host's disk is full (its state
+              says so): free space on that disk first; its guest carries on from where it
+              stopped
   K           kill it: power it off at once
   e           edit its settings: CPUs, memory, displays, resolution, borderless, capture
               input, GPU, audio, network, logs, extra QEMU arguments (they apply at its next
@@ -3892,6 +3977,7 @@ mod tests {
             dir,
             vm: Ok(vm),
             pid: None,
+            paused: None,
         }
     }
 
@@ -3957,6 +4043,16 @@ mod tests {
         running.pid = Some(1);
         let running_menu = [&[View, Stop, PowerOff, Edit, Usb, Disks][..], &every].concat();
         assert_eq!(commands(&running), running_menu);
+        // One QEMU paused because the host's disk is full can be resumed.
+        let mut paused = vm_row("t");
+        paused.pid = Some(1);
+        paused.paused = Some(runtime::DiskFull { file: None });
+        let paused_menu = [
+            &[View, Stop, Resume, PowerOff, Edit, Usb, Disks][..],
+            &every,
+        ]
+        .concat();
+        assert_eq!(commands(&paused), paused_menu);
         // A Mac passes no USB device or disk through.
         let mac = Host {
             os: Os::Mac,
@@ -4574,17 +4670,30 @@ mod tests {
         assert_eq!(saved.memory_mib, 8192);
     }
 
-    /// A start's line says the VM's window is open where the start opened one, and otherwise
-    /// that it runs without one and which key shows its screen here.
+    /// A start's line says the VM's window is open only once it shows the VM's screen, and
+    /// otherwise that it runs without one, with reims-vgpu's reason where it gave one, or that
+    /// its window has not shown yet, and which key shows its screen here.
     #[test]
     fn a_start_says_whether_its_window_opened() {
         assert_eq!(
-            started_line("t", 42, true),
+            started_line("t", 42, &StartWindow::Open),
             "t: running (pid 42); its window is open"
         );
         assert_eq!(
-            started_line("t", 42, false),
+            started_line("t", 42, &StartWindow::None(None)),
             "t: running (pid 42) without a window; v shows its screen in this terminal"
+        );
+        let why = "this GPU cannot show a window on this desktop: it presents to neither its \
+                   Wayland compositor nor its X server";
+        assert_eq!(
+            started_line("t", 42, &StartWindow::None(Some(why.into()))),
+            format!(
+                "t: running (pid 42) without a window ({why}); v shows its screen in this terminal"
+            )
+        );
+        assert_eq!(
+            started_line("t", 42, &StartWindow::NotShown),
+            "t: running (pid 42); its window has not shown yet; v shows its screen in this terminal"
         );
     }
 

@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   alpha:
-    if: github.repository == 'reims-go/reims-vgpu'
+    if: github.repository == 'lemon-casino/reims-vgpu'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

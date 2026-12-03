@@ -16,11 +16,13 @@ without the Apple paravirtualized GPU it once had, builds again in an
 firmware ("arm64 guests", below). `reims-ctl` makes an arm64 VM by
 restoring macOS from an IPSW onto its disk (`crates/reims-restore`), and
 starts it on `vmapple`: under HVF on an arm64 Mac, under KVM on arm64
-Linux, and under TCG on x86-64 Linux. `scripts/install-ctl.sh` builds the
-`qemu-system-aarch64` it runs on each of those hosts, beside
-`qemu-system-x86_64` on x86-64 Linux. Each VM needs one boot before it is
-ready: macOS makes its Data volume at its first boot and resets the VM, and
-`reims-restore finish-eacs DIR` then makes it bootable for Setup Assistant
+Linux, and under TCG on x86-64 Linux and Windows. `scripts/install-ctl.sh`
+builds the `qemu-system-aarch64` it runs on each of those hosts, beside
+`qemu-system-x86_64` on x86-64 Linux and Windows. Each VM needs one boot
+before it is ready: macOS makes its Data volume at its first boot and
+resets the VM, and `reims-restore finish-eacs DIR` then makes it bootable
+for Setup Assistant, or, where that boot failed or left its request for the
+Data volume behind, readies it for one more first boot
 (`crates/reims-restore/docs/design.md`, "The Data volume, by EACS").
 
 No test runs QEMU, so a VM boot is the only check of QEMU's side of the
@@ -175,10 +177,17 @@ virtio device (`d151bcd9`, upstream's `b501f21312`).
 | `reims-graphics-pci` on Windows: meson looks for the library there too, the memory walk passes each range of RAM that is a view of a section with the section's handle and the range's offset in it, and the control ring's doorbell is the EventNotifier's event | `a86885f8` |
 | the `dsound` audiodev plays where Windows has no recording device: its capture object is optional, where realize failed without one and QEMU exited ("Could not initialize DirectSoundCapture"); an input voice then fails to initialize, and reims-ctl gives such a host's input device a `none` audiodev of its own ("Windows hosts: sound", below) | `e435673c` |
 | WHPX on a host that is not Intel's intercepts the #GP of an MSR access (`intercept-msr-gp`, on by default there): an Intel guest's write of a 64-bit IA32_SYSENTER_ESP or _EIP gives Hyper-V the low 32 bits (QEMU's CPU state keeps all 64 until the vCPU's next full register read, and a read Hyper-V answers itself gives the low 32), and QEMU answers MISC_ENABLE, FEATURE_CONTROL and PLATFORM_INFO, which Hyper-V on AMD answers with #GP: macOS panicked on the first two at boot ("Windows hosts", below) | `40257041` |
-| WHPX offers the guest no TSC deadline timer where Hyper-V refuses its register (`WHvX64RegisterTscDeadline`), asked of a vCPU made for the question at init: the CPU model's `tsc-deadline` is filtered out as a feature the host lacks, and a macOS guest arms the local APIC's timer ("Windows hosts", below) | `c3704402` |
+| WHPX offers the guest no TSC deadline timer where Hyper-V refuses its register (`WHvX64RegisterTscDeadline`): the CPU model's `tsc-deadline` is filtered out as a feature the host lacks, and a macOS guest arms the local APIC's timer ("Windows hosts", below). It asks at init, of the one vCPU of a partition made for the question and deleted after it, which has the guest's partition's local APIC emulation, nested virtualization and processor feature banks: after a vCPU 0 made and deleted on the guest's own partition, Windows 10 19045 refused to make the guest's vCPU 0 (reported on that release). Where a step of that partition fails, QEMU warns, naming the step, and offers the timer | `c3704402`, "whpx: probe TSC deadline on throwaway partition and guard WHvResetPartition", `8b67676b` |
+| WHPX resets the partition (`WHvResetPartition`, at vCPU 0's reset-level put) only where Windows has the call: Windows 10 lacks it, and there a reset puts each vCPU's registers alone, where QEMU called the missing entry point and crashed at the machine's first reset (reported on Windows 10 22H2, 19045) | "whpx: probe TSC deadline on throwaway partition and guard WHvResetPartition" |
+| WHPX with kernel-irqchip, where the host's processor features offer nested virtualization but Hyper-V refuses the partition's `NestedVirtualization` property (`WHV_E_UNKNOWN_PROPERTY`, reported on Windows 11 24H2 hosts), warns and goes on with the banks' `NestedVirtSupport` cleared, where QEMU exited | "whpx: make nested virtualization property failure non-fatal", `30d11097` |
+| on Windows, the `file` driver's thread-pool requests (what reims-ctl's disks use: aio=threads, cache=writeback) answer a failed ReadFile or WriteFile with its error, where a failed read came back as zeros with success; a failed flush frees its request; a truncate sets the end of file without the handle's shared file pointer, which a request finishing between the two calls could move; requests run as coroutines; buffered files take requests at any alignment, where they were aligned to the volume's sector. aio=native's IOCP completion, AioContext moves and direct I/O are fixed in the same change and unused by reims-ctl. A full host disk now pauses the VM, as on Linux (contributor's PR 22, taken whole; measured on a Windows host's USB NVMe system disk, the commit gives the rows) | `2655904c`, `da50fbf9` |
+| on Windows a coroutine's fiber reserves its 1 MiB stack and commits 64 KiB of it at first (`CreateFiberEx`), the rest as the stack grows into it, where `CreateFiber` committed the whole stack, and a NULL fiber, which the host's spent commit charge gave, crashed in `SwitchToFiber`; a fiber that cannot be made, or a thread that cannot become one, is reported (`error_report`) before QEMU aborts, and a thread that already is a fiber is taken as it is (`GetCurrentFiber`) | "util/coroutine-windows: reserve 1 MiB stack with 64 KiB initial commit and check fiber creation", `2d8960b8` |
+| WHPX writes an MMIO exit's aligned 32-bit store itself where it is a `MOV r/m32, r32` or `MOV r/m32, imm32` in 64-bit mode, with no prefix but a REX without REX.W, through a base, a SIB or RIP, decoded from the exit's instruction bytes (`whpx_decode_mov_store32`, `target/i386/whpx/whpx-mmio.h`): it reads only the registers the store names, takes the store only where its address is the exit's guest virtual address, 4-aligned and at the guest physical address's place in its page, writes the 4 bytes and moves RIP past the store, with no page walk and no full register sync. Every other exit goes to the emulator as before, as does a store while the vCPU single-steps, is debugged, is in an interrupt shadow, has an interruption pending or has registers QEMU changed; a write the memory system refuses (`MEMTX_ACCESS_ERROR`) leaves RIP at the store, as the emulator does. `tests/unit/test-whpx-mmio.c` holds the decoder and the address check on any host | "whpx: fast-path aligned 32-bit MMIO MOV stores", `2517812e`, `30d11097` |
+| on WHPX with kernel-irqchip, a vCPU that runs on without the BQL reads nothing of QEMU's APIC: the IRR's read follows that return, and the TPR is read with kernel-irqchip=off alone; a port read's value goes into RAX over the exit's own RAX, written with RIP in one `WHvSetVirtualProcessorRegisters` call, where RAX was read first and the two written apart; and the main loop's `aio_prepare` on Windows calls `select()` only where a handler reads or writes a socket | "whpx, win32: reduce LAPIC IRR, PIO IN, and aio-win32 polling overhead" |
 | `vmapple` asks HVF for 40 bits of guest physical address, or the host's most where that is fewer (the machine's `get_physical_address_range`), where HVF's default is 36, and refuses to start where its RAM ends past them; the guest reads the size as its `ID_AA64MMFR0_EL1.PARange` ("arm64 guests", below) | `dc1b6821` |
 | `vmapple` answers the room past its RAM, from the end of RAM rounded up to 1 GiB to the end of the guest's physical addresses (the CPU's `PARange`, at most 40 bits, and under KVM at most KVM's largest IPA size), in whole GiB, as read-only machine properties, `x-pool-room-base` and `x-pool-room-size`, and places nothing there; `reims-graphics-pci` gives the library that room for the guest's Shared pool where no PC host bridge answers one, and reserves the range it took without fw_cfg where the machine has none ("The reims-graphics device", below) | `0590cfde` |
 | `reims-graphics-pci` populates each Shared pool piece once its add is answered, on a thread of its own in 2 MiB slices, so the guest's first touch of it takes no second-level fault: under KVM with `KVM_PRE_FAULT_MEMORY` on a vCPU of the thread's that never runs, under WHPX with `WHvAdviseGpaRange`'s populate. For that vCPU `KVM_CAP_MAX_VCPU_ID` is one past the guest's APIC ids, its TSC rejoins the guest vCPUs' generation after each of their reset-level puts, and a 20 ms timer ends a call left retrying; under KVM a removed piece's slots are deleted on the library's thread before its removal, off the BQL (`kvm_unmap_before_del`) ("The reims-graphics device", below) | `dd0e0d4a`, `9c95b677`, `a4dfdbf1`, `cfe57e55`, `b561d79c`, `d2de4f94`, `7ad9c809` |
+| `reims-graphics-pci` tells the library, as `pool_host_memory`, that the hypervisor takes no cacheable mapping of the GPU's own memory as guest memory, under KVM on an arm64 host whose VM does not answer `KVM_CAP_ARM_CACHEABLE_PFNMAP_SUPPORTED`, from that query alone (no property or option sets it): KVM takes a cacheable `VM_PFNMAP` mapping, as every host mapping of a Honeykrisp allocation is, as a memory slot only where the CPU has stage-2 forced write-back and `CACHE_DIC`, and an M1 Pro's refused the pool's first piece, where QEMU exited (`docs/lessons.md`); the library's pool blocks are then host memory the GPU imports. The check is in `reims-graphics-pci-kvm.c`, with its stub for targets without KVM; HVF, TCG, WHPX and KVM on x86-64 never set it | `5d0e52bd`, `34d2bb15` |
 | the x86 CPU's `x-avx512-xstate` property (off by default) lists the AVX-512 state components (opmask, ZMM_Hi256, Hi16_ZMM) in CPUID leaf 0xD whatever leaf 7 says, so a guest may turn them on in XCR0 while its feature bits say no AVX-512; the accelerator's filter drops them where the host lacks them ("x86-64 macOS guests: the CPU model", below) | `c3e40185` |
 
 The branch's other commits are the apple-gfx work `96e1b470` removes, and
@@ -1021,8 +1030,12 @@ without one and wrote 14 MiB.
 
 `reims-ctl` gives a VM its system disk as an image file in the VM's
 directory (qcow2 for a new disk), on QEMU's defaults (`cache=writeback`,
-`aio=threads`), on AHCI unless the VM's settings choose NVMe, which adds
-`discard=unmap`, or virtio. On AHCI
+`aio=threads`) but for a qcow2 image's L2 cache, which may grow to 32 MiB
+(`l2-cache-size=32M`: QEMU's own limit on Linux, and 8 MiB on Windows,
+which maps 64 GiB of a disk of 64 KiB clusters, half a new disk; QEMU
+keeps it to what the image's size needs). It is on AHCI unless the VM's
+settings choose NVMe or virtio, each of which adds `discard=unmap`, virtio
+with an iothread of its own. On AHCI
 the guest's flush (FLUSH CACHE EXT) is not queued: an x86-64 macOS 26.7.2
 guest started no other disk command while one ran, over 1,069 to 1,368
 flushes a boot. On NVMe it went on reading and writing during its flushes
@@ -1228,8 +1241,10 @@ the library and `ninja -j12 qemu-system-x86_64.exe` 293 s, beside SDL
     the timer where CPUID offers it, waits for interrupts that never come.
     With `-tsc-deadline` in `vm.toml`'s `cpu_flags` the kernel took the
     local APIC's timer. From `c3704402` WHPX asks Hyper-V for the register
-    at its init and, where it is refused, offers no TSC deadline timer, so
-    the CPU model's `tsc-deadline` is dropped with `check`'s warning
+    at its init (now of the vCPU of a partition of its own with the guest's
+    partition's processor, the table above) and, where it is refused,
+    offers no TSC deadline timer, so the CPU model's `tsc-deadline` is
+    dropped with `check`'s warning
     (`host doesn't support requested feature: CPUID[eax=01h].ECX.tsc-deadline
     [bit 24]`) and no flag is needed (read from code; no AMD host has run
     it). The Mac mini 2018's Hyper-V takes the register, and its guests keep
@@ -1259,9 +1274,11 @@ where it runs from no checkout, brings MSYS2's packages up to date
 CLANG64 shell. That installs its MSYS2 packages with pacman and, where
 there is no rustup, rustup with the `x86_64-pc-windows-gnullvm` host, whose
 builds link with CLANG64's clang and lld; it builds the library's dist tree
-and QEMU (WHPX, GTK, slirp, libusb, no guest agent), copies the CLANG64
-DLLs QEMU and qemu-img load beside them, and installs reims-ctl and
-reims-util into `%USERPROFILE%\.cargo\bin`. `install.toml` records the
+and QEMU, `qemu-system-x86_64` for x86-64 VMs and `qemu-system-aarch64` for
+arm64 VMs under TCG (WHPX, GTK, slirp, gnutls, libusb and usbredir, no guest
+agent), copies the CLANG64 DLLs QEMU and qemu-img load beside them, and
+installs reims-ctl, reims-restore and reims-util into
+`%USERPROFILE%\.cargo\bin`. `install.toml` records the
 MSYS2 bash the install ran in, and `reims-ctl update` runs the script there,
 with `MSYSTEM=CLANG64`. Whatever rustup's default host, the script builds
 with `rust-toolchain.toml`'s channel for the `x86_64-pc-windows-gnullvm` host
@@ -1269,7 +1286,15 @@ with `rust-toolchain.toml`'s channel for the `x86_64-pc-windows-gnullvm` host
 where it is missing, leaving the user's default as it was: with Windows'
 usual default host, `x86_64-pc-windows-msvc`, xtask, the build scripts,
 reims-ctl and reims-util would build for MSVC, which links only with Visual
-Studio's `link.exe`.
+Studio's `link.exe`. QEMU's `usb-redir` device connects a guest USB port
+to a chardev speaking the usbredir protocol. It is in the Windows build so
+that a program on the host speaking that protocol can give a VM a USB
+device of the host's, where reims-ctl passes none through (its USB
+passthrough is for VMs on Linux hosts, `crates/reims-ctl/src/usb.rs`).
+reims-ctl attaches nothing through it yet: no VM it starts has a
+`usb-redir` device. The build gets the parser from MSYS2's
+`mingw-w64-clang-x86_64-usbredir` package, and the install stops where the
+QEMU it staged lists no `usb-redir` device.
 
 With `REIMS_INSTALL_SKIP_HOST_CHECKS=1` in its environment, install.ps1
 skips the hypervisor platform's step, its check and its turning on, and
@@ -2309,7 +2334,7 @@ device of its own at slot 10, with `discard=unmap` on its drive; a VM on
 SATA has it on ICH9's AHCI controller (`crates/reims-ctl/src/qemu.rs`):
 
 ```sh
--drive id=disk,if=none,format=qcow2,file=disk.qcow2,discard=unmap \
+-drive id=disk,if=none,format=qcow2,file=disk.qcow2,l2-cache-size=32M,discard=unmap \
 -device nvme,drive=disk,serial=reims-ctl,addr=0xa
 ```
 
@@ -2379,13 +2404,15 @@ there, and how NVMe and AHCI compare on a host whose SSD shows no waits
 
 A VM whose settings choose virtio has its system disk on QEMU's
 `virtio-blk-pci` device of its own at slot 6, the first slot no other device
-of the machine takes, with SATA's drive options: no `discard=unmap`, which
-the NVMe waits above follow, and no iothread. OpenCore's image and the
-installer stay on AHCI (`crates/reims-ctl/src/qemu.rs`):
+of the machine takes, with NVMe's `discard=unmap`, which the NVMe waits
+above follow, and an iothread of its own (`io0`), which runs the disk's
+requests and their completions outside QEMU's main loop. OpenCore's image
+and the installer stay on AHCI (`crates/reims-ctl/src/qemu.rs`):
 
 ```sh
--drive id=disk,if=none,format=qcow2,file=disk.qcow2 \
--device virtio-blk-pci,drive=disk,addr=0x6
+-object iothread,id=io0 \
+-drive id=disk,if=none,format=qcow2,file=disk.qcow2,l2-cache-size=32M,discard=unmap \
+-device virtio-blk-pci,drive=disk,iothread=io0,addr=0x6
 ```
 
 macOS's AppleVirtIO (`com.apple.driver.AppleVirtIO`) drives it as an
@@ -2397,8 +2424,9 @@ to come from.
 **Measured** on 2026-11-23, with the guest set, option ROM, library and QEMU
 of `aed8655a6`, on the RTX 3090 of `homelab-um870-1` and 8 GiB of guest RAM:
 installed macOS 26.7.2 (25G332), booted from a `snapshot=on` overlay of its
-disk with the disk moved from SATA to virtio, answered SSH 15 s after QEMU
-started, as the same boot on SATA did (job m3-max-70320; neither a timing
+disk with the disk moved from SATA to virtio, on the drive options of then
+(SATA's: no `discard=unmap`, no iothread and QEMU's own L2 cache), answered
+SSH 15 s after QEMU started, as the same boot on SATA did (job m3-max-70320; neither a timing
 run), and presented its desktop on Metal 3 with ReimsGraphics loaded. It
 shut down from inside with QEMU exiting 0 and no fatal line (job
 m3-max-70333). Its `disk0` was the virtio disk (137.4 GB, internal, solid
@@ -2409,7 +2437,9 @@ installer attached OpenCore started macOS from the virtio disk.
 
 **Unknown**: whether macOS 11 to 15 start from a disk on virtio, whether
 macOS's Recovery and installers find a new disk there, and how virtio's disk
-waits on btrfs compare with AHCI's and NVMe's.
+waits on btrfs compare with AHCI's and NVMe's, now that the guest's TRIMs
+reach the image there too (`discard=unmap`, which the NVMe waits above
+follow) and its requests run on an iothread.
 
 ### x86-64 macOS guests: VMware SVGA
 
@@ -2601,14 +2631,19 @@ one ("arm64 guests: the boot check of our configuration", below), with:
   beside its disks.
 
 Its accelerator is the host's: `hvf,kernel-irqchip=on` on an arm64 Mac,
-`kvm` on arm64 Linux, and `tcg,thread=multi` on x86-64 Linux. On Linux the
-guest's RAM is a shared memfd. Under HVF the machine asks for 40 bits of
-guest physical address, which macOS's kernel maps (its `TCR_EL1.IPS` is 40
+`kvm` on arm64 Linux, and `tcg,thread=multi` on x86-64 Linux and Windows.
+On Linux the guest's RAM is a shared memfd, and on Windows shared memory of
+QEMU's RAM backend (`memory-backend-ram,share=on`), which reims-vgpu's QEMU
+makes a pagefile-backed section, as an x86-64 VM's. Under HVF the machine
+asks for 40 bits of guest physical address, which macOS's kernel maps (its `TCR_EL1.IPS` is 40
 bits, read from xnu's source), or for the host's most where that is fewer; HVF's default is 36, and
 the guest reads the size as its `ID_AA64MMFR0_EL1.PARange`. Under KVM the
 VM has KVM's largest IPA size, and under TCG the `max` CPU's `PARange` is 52
-bits. Windows runs no arm64 VM: its QEMU is built
-for x86-64 guests alone. `scripts/install-ctl.sh` builds that
+bits. On Windows an arm64 VM runs emulated as on x86-64 Linux, much slower
+than on an arm64 host. **Unmeasured** by us there: the one run so far is a
+contributor's report (PR 203), macOS 27.2.1 (26B131) restored, finished and
+booted to its desktop with 4 vCPUs on Windows 11, on an Intel Core
+i7-12700H with an RTX 3060 Laptop GPU. `scripts/install-ctl.sh` builds that
 `qemu-system-aarch64` with `--enable-gnutls`, since vmapple's AES engine
 needs a crypto library, and on a Mac with `--enable-hvf`, signing it with
 HVF's entitlement.
@@ -2655,6 +2690,20 @@ Ambrosia 0.1.3) in a Fedora 45 container that has the host's `/dev/kvm`,
   replaced` line was not read; `Expect` stops a boot whose patch replaced
   any other number.
 - `check-boot.sh -k` has not run: its guest probes build on a Mac.
+
+Under KVM on an arm64 Linux host whose VM does not answer
+`KVM_CAP_ARM_CACHEABLE_PFNMAP_SUPPORTED`, as on the M1 Pro above, KVM
+refuses a cacheable mapping of the GPU's own memory (Honeykrisp's) as a
+memory slot, so the VM's Shared pool is host memory the GPU imports: QEMU
+tells the library so (`pool_host_memory`, docs/api.md "The guest's Shared
+pool"). The library's pool blocks are then memfds of its own
+that rt imports as dma-bufs (`pool::HostMemoryBlocks`), which QEMU maps into
+the guest as it maps the guest's RAM; the device's start line ends `its
+blocks are host memory the GPU imports as dma-bufs, ...`, and a GPU that
+refuses such an import refuses the device at its start with one line. This
+form's known gap: it is built and unit-tested here, and run only by its
+contributor, on the M1 Pro above; no lab host is an arm64 Linux host, and its
+speed is not measured by us.
 
 ### arm64 guests: the device on Ambrosia
 

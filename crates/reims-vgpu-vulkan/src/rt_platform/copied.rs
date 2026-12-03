@@ -24,6 +24,28 @@
 //!   shader-write or atomic usage bound to a shader's slot and a resource declared for writing
 //!   can; an index, indirect or tessellation factor buffer, a blit's source, another texture
 //!   bound to a shader's slot and a resource declared for reading alone cannot.
+//! - **By the bytes a blit reaches** ([`Used::buffer_ranges`]): a blit's copy between buffers, a
+//!   fill of a buffer, and a copy between a buffer and a texture whose rows and images of the
+//!   texture's format say where its bytes lie (`super::blit`'s `buffer_image_ranges`) each note
+//!   the byte ranges of the copy they read or write, of any buffer over it (the copy's own, a
+//!   heap's in it, one pinned in it), joined where they touch, at most [`MAX_RANGES`] apart a
+//!   copy and command buffer; a sync goes through each range's 4 KiB chunks alone ("Compared a
+//!   chunk at a time"). Every other use reaches every byte, and syncs the whole of the copy: a
+//!   buffer bound to a shader's slot or declared with `useResource:`, whose shader may reach any
+//!   byte through its address; an index, indirect or tessellation factor buffer, whose bytes the
+//!   GPU reads where the arguments say as the work runs; a texture or a heap over the copy, an
+//!   attachment, a visibility result buffer, whose bytes no range names; a synchronize of a
+//!   buffer, which writes all of it; a copy between a buffer and a texture of a combined depth
+//!   and stencil format with no option, which names neither aspect's bytes; a range apart from
+//!   [`MAX_RANGES`] others; and an escaped copy (below). A copy of pages whose GPU writes are
+//!   dropped is written whole at each commit that uses it whatever its uses reach ("Writes
+//!   dropped"), and one of unchanging pages whole again at each completion ("Unchanging pages").
+//! - **Named to a device copy** ([`modified`]): a Managed buffer over a copy, on a GPU with memory
+//!   of its own, has a device copy of rt's, which rt fills from the copy with the ranges
+//!   `didModifyRange:` named, at the next commit of any command buffer, one that uses no object
+//!   over the copy among them. So each range named is copied in as it is named, before rt hears
+//!   of it, and a command buffer committed after it reads the CPU's bytes, as Metal owes, on any
+//!   queue; a commit's own sync of the copy then takes only what its uses reach.
 //! - **And for every command buffer of its process once it escaped** ([`Used::escaped`]): a copy
 //!   under an object whose identity left the guest's Metal with no message naming it (core's
 //!   `EscapedCopies`: a buffer's `gpuAddress` read, written by an argument encoder, under a
@@ -505,29 +527,46 @@ impl Drop for Fresh {
     }
 }
 
-/// A copy a command buffer uses, with byte ranges relative to the start of its block.
+/// A copy a command buffer uses, and the bytes of it its uses can read and can write ([`Used`]),
+/// as ranges of the copy's bytes from its first, which is its block's.
 #[derive(Clone)]
 pub(super) struct CopyUse {
+    /// The copy.
     copied: Arc<Copied>,
+    /// The bytes its uses can read: a blit's sources' ranges, or every byte for any other use.
     reads: Ranges,
+    /// The bytes its uses can write: a blit's destinations' ranges, or every byte for any other
+    /// use that can write it; none where its uses can only read it.
     writes: Ranges,
 }
 
+/// The most byte ranges of a copy a command buffer's uses keep apart ([`Ranges`]): a range apart
+/// from that many takes every byte of the copy, so a sync goes through at most as many runs of
+/// chunks, plus one for the other side's.
 const MAX_RANGES: usize = 16;
 
+/// The bytes of a copy a command buffer's uses reach, for reading or for writing ([`CopyUse`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Ranges {
+    /// These ranges of the copy's bytes, by start, no two overlapping or touching, at most
+    /// [`MAX_RANGES`] of them; none where no use reaches it so.
     Known(Vec<Range<usize>>),
+    /// Every byte of the copy: a use that names no range (the module's docs, "Synced for the
+    /// command buffers that use it"), or a range apart from [`MAX_RANGES`] others.
     All,
 }
 
 impl Ranges {
+    /// No bytes.
     const EMPTY: Self = Self::Known(Vec::new());
 
+    /// Whether it holds no byte.
     fn is_empty(&self) -> bool {
         matches!(self, Self::Known(ranges) if ranges.is_empty())
     }
 
+    /// Adds `bytes`, joined with each range it overlaps or touches; every byte, where it lies
+    /// apart from [`MAX_RANGES`] ranges already.
     fn add(&mut self, bytes: Range<usize>) {
         let Self::Known(ranges) = self else { return };
         let first = ranges.partition_point(|range| range.end < bytes.start);
@@ -599,6 +638,8 @@ impl Used {
         });
     }
 
+    /// Notes `note` of the command buffer's use of `copied`, its first or one more; a first that
+    /// reaches no byte is not kept.
     fn note(&self, copied: &Arc<Copied>, note: impl FnOnce(&mut CopyUse)) {
         let mut used = self.0.lock();
         match used.iter_mut().find(|u| Arc::ptr_eq(&u.copied, copied)) {
@@ -617,7 +658,12 @@ impl Used {
         }
     }
 
-    /// A blit reads or writes these buffer-relative byte ranges.
+    /// The command buffer's blit reads `ranges` of `buffer`'s bytes, or writes them where
+    /// `writes`: those ranges of its copy, where it lies over one, from the buffer's offset in
+    /// its block, the copy's first byte being the block's, whether the buffer is the copy's own,
+    /// a heap's in it or a pinned buffer in it. A Managed buffer's device copy, where rt keeps
+    /// one, takes the bytes named to it from the copy at the next commit of any command buffer,
+    /// which [`modified`] copied in as they were named.
     pub(super) fn buffer_ranges(
         &self,
         buffer: &RtBuffer,
@@ -627,17 +673,11 @@ impl Used {
         let Some(copied) = buffer.copied() else {
             return;
         };
-        // A Managed buffer with a separate GPU copy uploads any pending `didModifyRange:` ranges
-        // from its Shared backing at commit time, even if this blit touches a different page.
-        if buffer.copied_alias() || buffer.gpu_copy_apart() {
-            if ranges.into_iter().any(|bytes| !bytes.is_empty()) {
-                self.add(Some(copied), writes);
-            }
-            return;
-        }
         self.add_ranges(copied, writes, buffer.rt().offset(), ranges);
     }
 
+    /// The command buffer reads, or writes where `writes`, `ranges` of the bytes from `offset` of
+    /// `copied`, clamped to its length, each joined with those noted before (`Ranges::add`).
     fn add_ranges(
         &self,
         copied: &Arc<Copied>,
@@ -793,6 +833,34 @@ pub(super) fn copy_in(copies: &[CopyUse]) {
         tally.note(&u.copied, u.copied.copy_in(chunks), (&clock, at));
     }
     tally.count(true);
+    synced(IN_BYTES_CODE, tally.written, &clock, began);
+}
+
+/// A Managed buffer at `offset` in `copied`'s block, of which rt keeps a device copy, named
+/// `bytes` of its own changed (`didModifyRange:`): the chunks of the pages they reach are copied in
+/// now ([`Copied::copy_in`]), before rt is told, as at a commit that reads them, and counted as a
+/// commit's copy in is, as no commit. rt copies the bytes named from the copy into its device copy
+/// at the next commit of any command buffer, which need not use the copy (the module's docs,
+/// "Named to a device copy").
+pub(super) fn modified(copied: &Copied, offset: u64, bytes: Range<u64>) {
+    let at = |byte: u64| {
+        offset
+            .saturating_add(byte)
+            .min(copied.len.to_u64())
+            .to_usize()
+    };
+    let bytes = at(bytes.start)..at(bytes.end);
+    if bytes.is_empty() {
+        return;
+    }
+    let mut named = Ranges::EMPTY;
+    named.add(bytes);
+    let clock = crate::os::OsClock::new();
+    let began = clock.now_mono();
+    let mut tally = Tally::default();
+    let copied_in = copied.copy_in(named.chunks(&Ranges::EMPTY, copied.len));
+    tally.note(copied, copied_in, (&clock, began));
+    tally.count(false);
     synced(IN_BYTES_CODE, tally.written, &clock, began);
 }
 
@@ -1208,19 +1276,17 @@ mod tests {
         Ok(())
     }
 
+    /// A sync of a 4 KiB blit's range goes through the chunks the range reaches alone: one where
+    /// it starts at a chunk, two where it straddles one, where a whole sync goes through all of
+    /// the copy's, in the copy in and in the merge back.
     #[test]
-    fn a_64_mib_copy_scans_only_the_chunks_of_a_4_kib_blit() -> Result<(), &'static str> {
-        let len = 64 * 1024 * 1024;
+    fn a_4_kib_blit_s_sync_goes_through_only_the_chunks_it_reaches() -> Result<(), &'static str> {
+        let len = 64 * CHUNK;
         let mut pages = chunks(len / CHUNK);
-        let mut memory = chunks(len / CHUNK);
         let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
-        let copy = NonNull::new(memory.as_mut_ptr().cast::<u8>()).ok_or("copy memory")?;
-        // SAFETY: both allocations are disjoint, aligned and outlive the copy.
-        let copied = Arc::new(
-            unsafe { Copied::new(home, len, Kind::Merges, (copy, len, None)) }.ok_or("copy")?,
-        );
-        let clock = crate::os::OsClock::new();
-        for (offset, expected) in [(len / 2, 1), (len / 2 + 4, 2)] {
+        // SAFETY: the pages outlive the copy.
+        let copied = Arc::new(unsafe { copy_of(home, len, Kind::Merges) }.ok_or("copy")?);
+        for (offset, reached) in [(len / 2, 1), (len / 2 + 4, 2)] {
             let used = Used::default();
             used.add_ranges(
                 &copied,
@@ -1229,22 +1295,11 @@ mod tests {
                 std::iter::once(0..CHUNK.to_u64()),
             );
             let uses = used.take();
-            for (label, ranges, want) in [
-                ("whole", &Ranges::All, 16_384),
-                ("local", &uses[0].writes, expected),
-            ] {
-                let began = clock.now_mono();
-                let (_, in_bytes) = copied.copy_in(ranges.chunks(&Ranges::EMPTY, len));
-                let incoming = clock.now_mono().saturating_duration_since(began);
-                let began = clock.now_mono();
-                let (_, back_bytes) = copied.merge_back(ranges.chunks(&Ranges::EMPTY, len));
-                let outgoing = clock.now_mono().saturating_duration_since(began);
-                let segments = (in_bytes / CHUNK.to_u64(), back_bytes / CHUNK.to_u64());
-                assert_eq!(segments, (want, want));
-                eprintln!(
-                    "64 MiB / 4 KiB, offset {offset}, {label}: copy_in {} chunks {incoming:?}, merge_back {} chunks {outgoing:?}",
-                    segments.0, segments.1
-                );
+            for (ranges, chunks) in [(&Ranges::All, len / CHUNK), (&uses[0].writes, reached)] {
+                let gone_through = |(_, bytes): (u64, u64)| bytes / CHUNK.to_u64();
+                let copy_in = gone_through(copied.copy_in(ranges.chunks(&Ranges::EMPTY, len)));
+                let back = gone_through(copied.merge_back(ranges.chunks(&Ranges::EMPTY, len)));
+                assert_eq!((copy_in, back), (chunks.to_u64(), chunks.to_u64()));
             }
         }
         Ok(())

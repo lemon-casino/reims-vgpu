@@ -405,6 +405,18 @@ pub struct RvgGraphicsDeviceConfig {
     pub pool_physical_address: u64,
     /// The range's length in bytes, the most the pool may take: 0 for none.
     pub pool_physical_length: u64,
+    /// A fact of the host's, which it finds by asking its hypervisor and sets from nothing else:
+    /// 1 where the hypervisor takes no cacheable mapping of the GPU's own memory as guest memory,
+    /// as QEMU finds under Linux's KVM on arm64 where the VM does not answer
+    /// KVM_CAP_ARM_CACHEABLE_PFNMAP_SUPPORTED (KVM then refuses a cacheable VM_PFNMAP mapping as a
+    /// memory slot); 0 where it takes one, every other host, and a host built before this field.
+    /// At 1 each of the pool's blocks is ordinary memory of the library's own (on Linux a memfd
+    /// it maps shared) that the GPU imports as a dma-buf, which pool_add then maps; at 0 the
+    /// GPU's own memory. Nothing without a pool. Refused (RVG_ERR_INVALID_ARGUMENT): any other
+    /// value, and 1 on a platform that makes no such blocks (macOS and Windows); refused
+    /// (RVG_ERR_HOST_RESOURCES): 1 where the GPU refuses host memory as a dma-buf (NVIDIA's
+    /// driver, or a Linux host without udmabuf), which the create finds by importing one block.
+    pub pool_host_memory: u32,
 }
 
 // SAFETY: repr(C), a u32 first; pointers and u32s.
@@ -443,8 +455,9 @@ unsafe fn live<'a>(device: *const RvgGraphicsDevice, call: &'static str) -> &'a 
 /// tables, before any table is the library's: a struct_size refusal runs no destroy, and a later
 /// refusal runs each, the windows' first, display 0's first. Refusals: RVG_ERR_INVALID_ARGUMENT,
 /// RVG_ERR_UNSUPPORTED, RVG_ERR_HOST_RESOURCES (the host refused the region's memory, a pipe or
-/// a thread, or has no GPU device the library can use: none, or one its driver refused). Calls
-/// back: never, but a refusal's destroys.
+/// a thread, or has no GPU device the library can use: none, or one its driver refused; or
+/// the GPU refused the pool's host memory, `pool_host_memory`). Calls back: never, but a
+/// refusal's destroys.
 ///
 /// # Safety
 /// `config` is NULL or a live config; `device` is NULL or writable.
@@ -553,6 +566,11 @@ unsafe fn create(
         1 => true,
         _ => return refuse(RVG_ERR_INVALID_ARGUMENT),
     };
+    let pool_host_memory = match c.pool_host_memory {
+        0 => false,
+        1 => true,
+        _ => return refuse(RVG_ERR_INVALID_ARGUMENT),
+    };
     // SAFETY: the config's contract: NULL or a live map, and NULL or its files.
     let memory_map = match unsafe { memory_map(c.memory_map, c.memory_files) } {
         Ok(m) => m,
@@ -626,6 +644,7 @@ unsafe fn create(
         guest_arch,
         doorbell_pages,
         pool,
+        pool_host_memory,
     };
     match GraphicsDevice::with_platform(<Plat as reims_vgpu::ApiPlatform>::process(), config) {
         Ok(d) => {

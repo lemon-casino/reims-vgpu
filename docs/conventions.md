@@ -43,7 +43,16 @@ repeats the ones code cites.
     `replaceRegion:`), with no page logs. An app's no-copy memory, which no
     block maps, is rt's import of its pages, by their pointer or as a
     dma-buf of their files, and only where rt takes neither a copy synced
-    at the commits that use it (`rt_platform::copied`). One VkDevice per
+    at the commits that use it (`rt_platform::copied`). One exception: where
+    the host says its hypervisor takes no cacheable mapping of the GPU's own
+    memory as guest memory (QEMU under Linux's KVM on arm64 without
+    `KVM_CAP_ARM_CACHEABLE_PFNMAP_SUPPORTED`; the C API's
+    `pool_host_memory`), the pool's blocks are memfds of the library's
+    own that rt imports as dma-bufs (`pool::HostMemoryBlocks`), rt's existing
+    import with no new form of its own; the guest's Private blocks stay rt's.
+    Its known gap: it is built and unit-tested here, and run only by its
+    contributor, on an M1 Pro under Fedora Asahi Remix; no lab host is of
+    that kind, and its speed is not measured by us. One VkDevice per
     process serves everything, the window's presents included, and no path
     shares objects across devices. The guest's processes are therefore not
     isolated from each other on the device: every byte on it is
@@ -226,8 +235,9 @@ repeats the ones code cites.
     `os/linux/heap_trim.rs`), the display's
     (`display-view-refused`, a draw of the display that kept the window's
     last frame, or a read of it that answered black, because the platform
-    refused the display's view of the texture it shows: `graphics/sink.rs`,
-    "The display's view"), and the guest's slow answers'
+    refused the display's view of the texture it shows, or the texture over
+    the scanout's pixels a draw that scales the scanout samples:
+    `graphics/sink.rs`, "The display's view" and "Sizes"), and the guest's slow answers'
     (`slow-answer-over-make`, a ring-0 answer that went on its ring a frame,
     16.7 ms, or more after the device read its command, during which a make
     of rt's pool ran, and `slow-answer-over-make-max-ns` the longest;

@@ -361,7 +361,8 @@ pub fn parse_resolution(s: &str) -> Result<(u32, u32)> {
 #[serde(default)]
 pub struct Gpu {
     /// The Vulkan driver's manifest (ICD JSON) that reaches the GPU. Where [`Gpu::select`] is
-    /// none, the loader is limited to it: `VK_DRIVER_FILES`.
+    /// none, the loader is limited to it: `VK_DRIVER_FILES`, and each start finds it again first
+    /// ([`crate::gpu`], "A VM's driver at its start"), as a driver update can move it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub driver_file: Option<PathBuf>,
     /// The GPU's PCI device ID, where its driver drives several GPUs: the loader keeps that GPU
@@ -840,38 +841,12 @@ pub fn check_mac(mac: &str) -> Result<()> {
     Ok(())
 }
 
-/// A locally administered MAC in QEMU's 52:54:00 prefix.
+/// A locally administered MAC in QEMU's 52:54:00 prefix, its last three bytes from the OS's
+/// random source (the getrandom crate's, on Windows `ProcessPrng`).
 pub fn random_mac() -> String {
-    let b = random_bytes::<3>();
+    let mut b = [0u8; 3];
+    getrandom::fill(&mut b).expect("the OS's random source");
     format!("52:54:00:{:02x}:{:02x}:{:02x}", b[0], b[1], b[2])
-}
-
-fn random_bytes<const N: usize>() -> [u8; N] {
-    use std::io::Read;
-    let mut b = [0u8; N];
-    if std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut b))
-        .is_err()
-    {
-        // Windows has no /dev/urandom. The clock alone is no random source there: it counts
-        // 100 ns, so its low bytes hold some 22 bits, the first of them a multiple of 4, and the
-        // pid, shifted past them, changes none. std's RandomState is keyed from the OS's random
-        // source (ProcessPrng on Windows), so a hash it keys is unpredictable; the clock and the
-        // pid are hashed in too.
-        use std::hash::{BuildHasher, Hasher};
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        let keys = std::collections::hash_map::RandomState::new();
-        for (i, chunk) in b.chunks_mut(8).enumerate() {
-            let mut h = keys.build_hasher();
-            h.write_usize(i);
-            h.write_u128(t.as_nanos());
-            h.write_u32(std::process::id());
-            chunk.copy_from_slice(&h.finish().to_le_bytes()[..chunk.len()]);
-        }
-    }
-    b
 }
 
 /// A size such as `8G`, `8GiB`, `512M` or `1.5T`, in MiB; a bare number is GiB.

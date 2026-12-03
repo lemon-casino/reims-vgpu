@@ -68,6 +68,9 @@ pub enum Cmd {
         #[arg(long)]
         timeout: Option<u64>,
     },
+    /// Resume a VM that QEMU paused because this host's disk is full, once there is room on it
+    /// again: its guest carries on from where it stopped
+    Resume { name: String },
     /// Show a VM's settings and state
     Show { name: String },
     /// Change a VM's settings (they apply at its next start)
@@ -377,7 +380,8 @@ fn create_examples_on(host: Host) -> String {
 
     # An IPSW of your own, read where it is: Apple offers only the current macOS to download.
     # macOS makes its Data volume at the VM's first boot and then resets the VM: after that
-    # boot, reims-restore finish-eacs DIR makes it ready for Setup Assistant
+    # boot, reims-restore finish-eacs DIR makes it ready for Setup Assistant, or asks for one
+    # more first boot
     reims-ctl create mac --ipsw {ipsw}",
         installer = path("~/Downloads/BaseSystem.dmg"),
         old_disk = path("~/vms/old/disk.qcow2"),
@@ -655,6 +659,9 @@ pub fn main(cli: Cli) -> Result<i32> {
                 eprintln!("warning: {n}");
             }
             println!("{name}: running, pid {}", started.pid);
+            if let Some(w) = window_line(&name, &started.window) {
+                println!("{w}");
+            }
         }
         Cmd::Stop {
             name,
@@ -665,6 +672,7 @@ pub fn main(cli: Cli) -> Result<i32> {
             let t = timeout.map_or(vm.config.stop_timeout(), vm::stop_timeout);
             runtime::stop(&vm, force, t, |s| println!("{name}: {s}"))?;
         }
+        Cmd::Resume { name } => println!("{}", runtime::resume(&Registry::load()?.open(&name)?)?),
         Cmd::Show { name } => show(&Registry::load()?.open(&name)?, host),
         Cmd::Set(a) => set(*a, host)?,
         Cmd::View {
@@ -813,21 +821,33 @@ pub fn script_comment(vm: &Vm) -> String {
     )
 }
 
+/// Whether QEMU has paused the running `vm` because the host's disk is full: None where it runs
+/// on, or its QMP socket does not answer in [`runtime::PAUSE_WAIT`].
+fn disk_full(vm: &Vm) -> Option<runtime::DiskFull> {
+    runtime::disk_full(vm, runtime::PAUSE_WAIT).ok().flatten()
+}
+
 fn list(json: bool) -> Result<()> {
     let reg = Registry::load()?;
     if json {
         let mut out = Vec::new();
         for e in &reg.vms {
-            let (state, pid) = match Vm::load(&e.dir) {
+            let (state, pid, why) = match Vm::load(&e.dir) {
                 Ok(vm) => match runtime::pid(&vm) {
-                    Some(p) => ("running", Some(p)),
-                    None => ("stopped", None),
+                    Some(p) => match disk_full(&vm) {
+                        Some(f) => ("paused", Some(p), Some(f.explain(&vm))),
+                        None => ("running", Some(p), None),
+                    },
+                    None => ("stopped", None, None),
                 },
-                Err(_) => ("broken", None),
+                Err(_) => ("broken", None, None),
             };
-            out.push(
-                serde_json::json!({ "name": e.name, "dir": e.dir, "state": state, "pid": pid }),
-            );
+            let mut v =
+                serde_json::json!({ "name": e.name, "dir": e.dir, "state": state, "pid": pid });
+            if let Some(why) = why {
+                v["why"] = why.into();
+            }
+            out.push(v);
         }
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
@@ -840,14 +860,19 @@ fn list(json: bool) -> Result<()> {
         "{:<20} {:<9} {:>5} {:>7} {:<11} DIR",
         "NAME", "STATE", "CPUS", "MEMORY", "GRAPHICS"
     );
+    // Why each paused VM is paused, below the table.
+    let mut paused = Vec::new();
     for e in &reg.vms {
         match Vm::load(&e.dir) {
             Ok(vm) => {
                 let c = &vm.config;
-                let state = if runtime::running(&vm) {
-                    "running"
-                } else {
+                let state = if !runtime::running(&vm) {
                     "stopped"
+                } else if let Some(f) = disk_full(&vm) {
+                    paused.push(format!("{} is paused: {}", e.name, f.explain(&vm)));
+                    "paused"
+                } else {
+                    "running"
                 };
                 println!(
                     "{:<20} {:<9} {:>5} {:>7} {:<11} {}",
@@ -861,6 +886,9 @@ fn list(json: bool) -> Result<()> {
             }
             Err(err) => println!("{:<20} {:<9} {err:#}", e.name, "broken"),
         }
+    }
+    for p in paused {
+        println!("\n{p}");
     }
     Ok(())
 }
@@ -985,8 +1013,27 @@ fn create_cmd(a: CreateArgs, host: Host) -> Result<()> {
             eprintln!("warning: {n}");
         }
         println!("{name}: running, pid {}", started.pid);
+        if let Some(w) = window_line(&name, &started.window) {
+            println!("{w}");
+        }
     }
     Ok(())
+}
+
+/// What a start from the command line says of the VM's window after its pid
+/// ([`runtime::Started::window`]): nothing where it shows the screen or where none opens here, as
+/// on a host where no window can open; else why it shows none, as reims-vgpu said (a GPU that
+/// presents to no window system of the desktop), or that it has not shown yet, and the command
+/// that shows the screen in the terminal.
+fn window_line(name: &str, window: &runtime::StartWindow) -> Option<String> {
+    let view = format!("`reims-ctl view {name}` shows its screen in the terminal");
+    match window {
+        runtime::StartWindow::Open | runtime::StartWindow::None(None) => None,
+        runtime::StartWindow::None(Some(why)) => Some(format!("{name}: no window: {why}; {view}")),
+        runtime::StartWindow::NotShown => {
+            Some(format!("{name}: its window has not shown yet; {view}"))
+        }
+    }
 }
 
 fn confirm(question: &str) -> bool {
@@ -1101,18 +1148,13 @@ fn delete(name: &str, keep_files: bool, yes: bool) -> Result<()> {
     Ok(())
 }
 
-/// Lines describing a VM, for `show` and the interface's details.
-pub fn describe(vm: &Vm, host: Host) -> Vec<(String, String)> {
+/// Lines describing a VM, for `show` and the interface's details: its state as QEMU's pid has
+/// it, paused where `full` says the host's disk is full ([`runtime::DiskFull`]).
+pub fn describe(vm: &Vm, host: Host, full: Option<&runtime::DiskFull>) -> Vec<(String, String)> {
     let c = &vm.config;
     let mut v: Vec<(String, String)> = Vec::new();
     let mut add = |k: &str, val: String| v.push((k.into(), val));
-    add(
-        "state",
-        match runtime::pid(vm) {
-            Some(p) => format!("running (pid {p})"),
-            None => "stopped".into(),
-        },
-    );
+    add("state", runtime::state_line(vm, runtime::pid(vm), full));
     add("kind", c.profile.describe(host).into());
     add("directory", paths::tilde(&vm.dir));
     add("cpus", c.cpus.to_string());
@@ -1272,7 +1314,8 @@ pub fn describe(vm: &Vm, host: Host) -> Vec<(String, String)> {
 
 fn show(vm: &Vm, host: Host) {
     println!("{}", vm.name());
-    for (k, v) in describe(vm, host) {
+    let full = runtime::running(vm).then(|| disk_full(vm)).flatten();
+    for (k, v) in describe(vm, host, full.as_ref()) {
         println!("  {k:<13} {v}");
     }
 }
@@ -1989,13 +2032,13 @@ fn doctor_on(
             line(ok, "desktop session", detail);
         }
         // The Windows Hypervisor Platform, the GPUs, the sound devices and the desktop, for the
-        // x86-64 VMs Windows runs.
+        // x86-64 and arm64 VMs Windows runs.
         #[cfg(windows)]
-        crate::host::Os::Windows if profile == Profile::Q35X86_64 => windows_checks(&mut line),
-        crate::host::Os::Linux
-        | crate::host::Os::Mac
-        | crate::host::Os::Windows
-        | crate::host::Os::Other => {}
+        crate::host::Os::Windows => windows_checks(host, &vms, &mut line),
+        // A reims-ctl built for another OS never runs on Windows.
+        #[cfg(not(windows))]
+        crate::host::Os::Windows => {}
+        crate::host::Os::Linux | crate::host::Os::Mac | crate::host::Os::Other => {}
     }
     if profile == Profile::Q35X86_64 {
         // What makes a new VM's OpenCore image, with its OVMF, and downloads its installer.
@@ -2065,17 +2108,35 @@ fn needs_kvm(host: Host, vms: &[Vm]) -> bool {
     vms.iter().any(|vm| kvm(vm.config.profile))
 }
 
+/// Whether a VM this Windows host runs needs WHPX: one of `vms` whose profile runs on WHPX, or,
+/// with no VMs yet, the default profile (`q35-x86_64`). Arm64 VMs run on TCG without WHPX.
+#[cfg(windows)]
+fn needs_whpx(host: Host, vms: &[Vm]) -> bool {
+    let whpx = |p: Profile| p.accel(host) == "whpx";
+    if vms.is_empty() {
+        return host.default_profile().is_some_and(whpx);
+    }
+    vms.iter().any(|vm| whpx(vm.config.profile))
+}
+
 /// doctor's checks of a Windows host, each a `line`.
 #[cfg(windows)]
-fn windows_checks(line: &mut dyn FnMut(bool, &str, String)) {
+fn windows_checks(host: Host, vms: &[Vm], line: &mut dyn FnMut(bool, &str, String)) {
     let whpx = crate::os::whpx_present();
+    let required = needs_whpx(host, vms);
     line(
-        whpx == Some(true),
+        whpx == Some(true) || !required,
         "hypervisor platform",
         match whpx {
             Some(true) => "on, with a hypervisor running".into(),
+            Some(false) if !required => {
+                "on, with no hypervisor running; arm64 VMs run on TCG without it".into()
+            }
             Some(false) => "on, but it answers that no hypervisor runs: turn virtualization \
                             (VT-x or AMD-V) on in the PC's firmware settings"
+                .into(),
+            None if !required => "off; arm64 VMs run on TCG without it (x86-64 VMs need Windows \
+                                  Hypervisor Platform)"
                 .into(),
             None => "off, and VMs need it: run scripts\\install.ps1, or turn on Windows \
                      Hypervisor Platform in Windows Features (optionalfeatures), then restart"
@@ -2184,6 +2245,25 @@ fn plural(n: usize, what: &str) -> String {
 mod tests {
     use super::*;
     use crate::testenv::Env;
+
+    /// A start from the command line says nothing more of a window that shows, or of one no
+    /// window system lets open; it says why none shows where reims-vgpu said, and that it has not
+    /// shown yet, each with the command that shows the screen in the terminal
+    #[test]
+    fn a_start_says_why_its_window_shows_nothing() {
+        use runtime::StartWindow;
+        assert_eq!(window_line("t", &StartWindow::Open), None);
+        assert_eq!(window_line("t", &StartWindow::None(None)), None);
+        let view = "`reims-ctl view t` shows its screen in the terminal";
+        assert_eq!(
+            window_line("t", &StartWindow::None(Some("this GPU cannot".into()))),
+            Some(format!("t: no window: this GPU cannot; {view}"))
+        );
+        assert_eq!(
+            window_line("t", &StartWindow::NotShown),
+            Some(format!("t: its window has not shown yet; {view}"))
+        );
+    }
 
     /// doctor's kernel line fails on Linux 7.1, naming the 7.2 a VM on reims-vgpu's GPU needs,
     /// and is ok on 7.3: on arm64 Linux, where doctor probes no GPU.
@@ -2399,7 +2479,7 @@ mod tests {
         register("t", &dir, &config(""));
         let capture = || Vm::load(&dir).unwrap().config.display.capture;
         let line = || {
-            describe(&Vm::load(&dir).unwrap(), Host::current())
+            describe(&Vm::load(&dir).unwrap(), Host::current(), None)
                 .into_iter()
                 .find(|(k, _)| k == "capture")
                 .map(|(_, v)| v)
@@ -2443,7 +2523,7 @@ mod tests {
         };
         let host = Host::current();
         let line = |vm: &Vm| {
-            describe(vm, host)
+            describe(vm, host, None)
                 .into_iter()
                 .find(|(k, _)| k.starts_with("display"))
                 .unwrap()
@@ -2489,7 +2569,7 @@ mod tests {
         vm.config.display.count = 2;
         vm.config.graphics = Some(vm::Graphics::VmwareSvga);
         assert!(
-            !describe(&vm, host)
+            !describe(&vm, host, None)
                 .iter()
                 .any(|(k, _)| k.starts_with("display"))
         );

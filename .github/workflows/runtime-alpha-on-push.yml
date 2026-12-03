@@ -2,7 +2,12 @@ name: Queue Runtime Alpha
 
 on:
   push:
-    branches: [intel-vm-suspend]
+    branches: [master]
+    paths-ignore:
+      - "packaging/windows-runtime/**"
+      - ".github/workflows/**"
+      - "docs/**"
+      - "*.md"
 
 permissions:
   actions: write

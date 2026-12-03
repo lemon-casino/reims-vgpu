@@ -4,9 +4,9 @@
 
 | 组件 | 源码 | 维护范围 |
 | :--- | :--- | :--- |
-| Reims vGPU | [`lemon-casino/reims-vgpu`](https://github.com/lemon-casino/reims-vgpu/tree/intel-vm-suspend) | GPU 挂起重放、窗口、CLI 兼容性修复及内置 `vendor/qemu/` |
-| QEMU | 内置于 [`lemon-casino/reims-vgpu`](https://github.com/lemon-casino/reims-vgpu/tree/intel-vm-suspend/vendor/qemu)（`vendor/qemu/`） | Windows WHPX、文件迁移和设备状态保存恢复（不再依赖独立 `qemu-reims-vgpu` 子模块仓库） |
-| metal2vulkan | [`lemon-casino/metal2vulkan`](https://github.com/lemon-casino/metal2vulkan/tree/development) | Vulkan 渲染、multi-draw-indirect 与 GPU 地址重放 |
+| Reims vGPU | [`lemon-casino/reims-vgpu`](https://github.com/lemon-casino/reims-vgpu/tree/master) | GPU 挂起重放、窗口、CLI 兼容性修复及内置 `vendor/qemu/` |
+| QEMU | 内置于 [`lemon-casino/reims-vgpu`](https://github.com/lemon-casino/reims-vgpu/tree/master/vendor/qemu)（`vendor/qemu/`） | Windows WHPX、文件迁移和设备状态保存恢复（不再依赖独立 `qemu-reims-vgpu` 子模块仓库） |
+| metal2vulkan | [`lemon-casino/metal2vulkan`](https://github.com/lemon-casino/metal2vulkan/tree/master) | Vulkan 渲染、multi-draw-indirect 与 GPU 地址重放 |
 | reims-util | [`reims-go/reims-util`](https://github.com/reims-go/reims-util/tree/development) | OpenCore 和 macOS 安装介质，包括并发离线下载 |
 
 Reims vGPU 将 QEMU 源码直接合入 `vendor/qemu/` 目录（无外部子模块），用 `Cargo.toml` 和 `Cargo.lock` 固定 metal2vulkan，用 `crates/reims-ctl/src/reims_util.rs` 固定 reims-util。CI 根据这些源码与固定值构建，并在运行时清单和对应源码包中记录各组件的仓库及实际提交。

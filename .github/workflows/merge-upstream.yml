@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: merge-upstream-intel-vm-suspend
+  group: merge-upstream-master
   cancel-in-progress: false
 
 jobs:
@@ -20,12 +20,12 @@ jobs:
     outputs:
       runtime_commit: ${{ steps.merge.outputs.runtime_commit }}
     steps:
-      - name: Merge upstream into the maintenance branch
+      - name: Merge upstream into the main branch
         id: merge
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TARGET_BRANCH: intel-vm-suspend
+          TARGET_BRANCH: master
           UPSTREAM_REPO: steelbrain/reims-vgpu
           UPSTREAM_BRANCH: master
           GIT_AUTHOR_NAME: Lemon

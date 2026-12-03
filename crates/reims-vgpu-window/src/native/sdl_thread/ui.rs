@@ -226,7 +226,10 @@ fn start_video(sink: Option<&dyn FrameSink>) -> bool {
         return false;
     }
     #[cfg(target_os = "windows")]
-    super::super::windows::install_unicode_input_hook();
+    {
+        super::super::windows::install_unicode_input_hook();
+        super::super::windows::hook_messages();
+    }
     crate::drop::install_host_drop_forwarder();
     // SAFETY: SDL's video runs.
     let kind = unsafe { SDL_RegisterEvents(1) };

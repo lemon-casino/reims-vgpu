@@ -31,6 +31,8 @@ pub const IMPL_VAR: &str = "REIMS_VGPU_WINDOW_IMPL";
 pub const CAPTURE_VAR: &str = "REIMS_VGPU_WINDOW_CAPTURE";
 /// The fixed guest mode switch's variable.
 pub const FIXED_MODE_VAR: &str = "REIMS_VGPU_WINDOW_FIXED_MODE";
+/// The opt-in seamless input switch's variable (Linux and Windows).
+pub const SEAMLESS_INPUT_VAR: &str = "REIMS_VGPU_WINDOW_SEAMLESS_INPUT";
 
 /// Whether a click into the image captures input where the capture switch is unset.
 pub const CAPTURE_DEFAULT: bool = true;
@@ -48,6 +50,8 @@ pub struct Settings {
     pub capture: bool,
     /// Keep offering the configured guest resolution instead of following the window's pixels.
     pub fixed_mode: bool,
+    /// Forward pointer clicks (including the focus click) without capturing input.
+    pub seamless_input: bool,
 }
 
 impl Default for Settings {
@@ -58,6 +62,7 @@ impl Default for Settings {
             window_impl: WindowImpl::AppKit,
             capture: CAPTURE_DEFAULT,
             fixed_mode: false,
+            seamless_input: false,
         }
     }
 }
@@ -130,6 +135,11 @@ pub fn parse_fixed_mode(value: Option<&str>) -> bool {
     value.is_some_and(parse_switch)
 }
 
+/// Whether seamless input is on (`1`, `true`, `yes` or `on`, in any case); default off.
+pub fn parse_seamless_input(value: Option<&str>) -> bool {
+    value.is_some_and(parse_switch)
+}
+
 /// The process's settings, read from its environment the first time they are asked for. A
 /// value that is not UTF-8 counts as unset.
 pub fn settings() -> &'static Settings {
@@ -141,6 +151,7 @@ pub fn settings() -> &'static Settings {
             window_impl: parse_impl(var(IMPL_VAR).as_deref()),
             capture: parse_capture(var(CAPTURE_VAR).as_deref()),
             fixed_mode: parse_fixed_mode(var(FIXED_MODE_VAR).as_deref()),
+            seamless_input: parse_seamless_input(var(SEAMLESS_INPUT_VAR).as_deref()),
             ..parse(borderless.as_deref(), screens.as_deref())
         }
     })

@@ -117,6 +117,13 @@ impl Input {
         self.0.focus_lost().capture_changed
     }
 
+    /// A modal loop of Windows' started over the window ([`modal_loop_started`]): every key and
+    /// button held is lifted.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn modal_loop_started(&mut self) {
+        self.0.modal_loop_started();
+    }
+
     /// Whether input, the keyboard and the pointer, is captured.
     pub(crate) fn is_captured(&self) -> bool {
         self.0.is_captured()
@@ -142,6 +149,48 @@ impl Input {
             }
             input::send(callbacks, event);
         });
+    }
+}
+
+/// Windows started a modal loop over the window whose handle is `hwnd` (moving or sizing it, its
+/// system menu: `super::super::windows`): its input lifts every key and button held and sends
+/// their ups at once.
+#[cfg(target_os = "windows")]
+pub(crate) fn modal_loop_started(hwnd: *mut std::ffi::c_void) {
+    shell::try_each_open_mut(|shell| {
+        // SAFETY: SDL's window, open, on the UI thread, which made it.
+        if !shell.closed && unsafe { super::super::windows::handle_of(shell.sdl) } == hwnd {
+            shell.input.modal_loop_started();
+            shell.flush();
+        }
+    });
+}
+
+/// Toggles borderless desktop full screen on `shell`'s SDL window (Ctrl+Alt+Enter) and keeps the
+/// Windows taskbar full-screen mark in sync.
+fn toggle_fullscreen(shell: &mut Shell) {
+    // SAFETY: the window is SDL's, on this thread.
+    let was_full = (unsafe { SDL_GetWindowFlags(shell.sdl) } & SDL_WINDOW_FULLSCREEN).0 != 0;
+    let next = !was_full;
+    // SAFETY: the window is SDL's, on this thread.
+    let ok = unsafe { SDL_SetWindowFullscreen(shell.sdl, next) };
+    if !ok {
+        log::warn!(
+            target: "reims_vgpu_window",
+            "window {:?}: toggling full screen failed ({})",
+            shell.window.title(),
+            crate::sdl::sdl_error()
+        );
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // SAFETY: SDL's window on the UI thread.
+        shell.os.full_screen = if next {
+            unsafe { super::super::windows::FullScreenMark::of(shell.sdl, shell.window.title()) }
+        } else {
+            None
+        };
     }
 }
 
@@ -225,7 +274,8 @@ pub(crate) fn open(window: &Arc<Window>, borderless: bool, _taken: &[Frame]) -> 
                     .and_then(|callbacks| callbacks.beyond.clone()),
                 callbacks.and_then(|callbacks| callbacks.motion),
             )
-            .with_capture(Capture::with_setting(crate::env::settings().capture)),
+            .with_capture(Capture::with_setting(crate::env::settings().capture))
+            .with_seamless(crate::env::settings().seamless_input),
         ),
         state: State {
             display,
@@ -451,11 +501,11 @@ pub(crate) fn input_event(shell: &mut Shell, kind: u32, event: &SDL_Event) -> bo
             // SAFETY: a key event.
             let key = unsafe { event.key };
             keymap::usb_usage(key.scancode.0).is_some_and(|usage| {
-                shell
-                    .input
-                    .0
-                    .key(usage, key.down, key.repeat)
-                    .capture_changed
+                let reaction = shell.input.0.key(usage, key.down, key.repeat);
+                if reaction.toggle_fullscreen {
+                    toggle_fullscreen(shell);
+                }
+                reaction.capture_changed
             })
         }
         _ => false,

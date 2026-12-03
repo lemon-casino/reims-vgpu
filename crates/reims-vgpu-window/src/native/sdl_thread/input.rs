@@ -107,6 +107,8 @@ pub(crate) struct Reaction {
     /// The capture state changed: the keyboard grab, the pointer's hold, the title and the cursor
     /// follow it.
     pub(crate) capture_changed: bool,
+    /// The person pressed Ctrl+Alt+Enter to toggle full screen.
+    pub(crate) toggle_fullscreen: bool,
 }
 
 /// What the input sends the host, in the order it is sent.
@@ -187,6 +189,8 @@ pub(crate) struct Input {
     keys: KeyState,
     /// Who gets the keyboard.
     capture: Capture,
+    /// Seamless input: forwards clicks (including focus click) without capturing input.
+    seamless: bool,
     /// The `BUTTON_*` bits of the buttons the guest was told are down.
     buttons: u32,
     /// The pointer event last sent.
@@ -247,6 +251,11 @@ impl Input {
     /// off ([`Capture::with_setting`]).
     pub(crate) fn with_capture(self, capture: Capture) -> Input {
         Input { capture, ..self }
+    }
+
+    /// This input with opt-in seamless mode (`REIMS_VGPU_WINDOW_SEAMLESS_INPUT`).
+    pub(crate) fn with_seamless(self, seamless: bool) -> Input {
+        Input { seamless, ..self }
     }
 
     /// Whether the captured pointer has gone past the image's edge.
@@ -310,10 +319,14 @@ impl Input {
         self.capture.pointer_confinement(image)
     }
 
-    /// What the title ends with: the release chord while captured, in the host's OS's names for
-    /// its keys, and that a click captures while not ([`Capture::title_suffix`]).
+    /// What the title ends with: seamless mode when enabled, else the release chord while captured
+    /// and that a click captures while not ([`Capture::title_suffix`]).
     pub(crate) fn title_suffix(&self) -> &'static str {
-        self.capture.title_suffix(HOST_OS)
+        if self.seamless {
+            " \u{2014} seamless input"
+        } else {
+            self.capture.title_suffix(HOST_OS)
+        }
     }
 
     /// What to send, taken.
@@ -452,17 +465,15 @@ impl Input {
                 .focused_at
                 .is_some_and(|t| timestamp.saturating_sub(t) < FOCUS_CLICK_NS);
         let was_captured = self.is_captured();
-        let forward = if was_captured {
-            true
-        } else {
-            self.capture.click_in_image(!focusing).forward
-        };
+        let forward =
+            self.seamless || was_captured || self.capture.click_in_image(!focusing).forward;
         if forward {
             self.buttons |= bit;
             self.pointer(point, at.image, mode, true);
         }
         Reaction {
             capture_changed: self.is_captured() != was_captured,
+            ..Reaction::default()
         }
     }
 
@@ -552,6 +563,18 @@ impl Input {
             }
             return Reaction::default();
         }
+        // Ctrl+Alt+Enter (Keyboard Return 0x28 or Keypad Enter 0x58) toggles full screen without
+        // leaving modifier keys stuck in the guest.
+        if !repeat && matches!(usage, 0x28 | 0x58) {
+            let mods = self.keys.held_modifiers();
+            if mods.control && mods.option && !mods.command && !mods.shift {
+                self.lift_keys();
+                return Reaction {
+                    toggle_fullscreen: true,
+                    ..Reaction::default()
+                };
+            }
+        }
         if let Some(event) = self.keys.key_down(usage, repeat) {
             self.out.push(ToHost::Key(event));
         }
@@ -576,7 +599,24 @@ impl Input {
         self.let_go_away();
         Reaction {
             capture_changed: self.capture.resign_key(),
+            ..Reaction::default()
         }
+    }
+
+    /// A modal loop of the host's started over the window (on Windows: moving or sizing it, its
+    /// system menu, `super::super::windows`): every key and button held is lifted at once, the
+    /// keyboard and capture kept.
+    #[cfg_attr(
+        not(any(target_os = "windows", test)),
+        expect(
+            dead_code,
+            reason = "only Windows runs a modal loop inside a window's message"
+        )
+    )]
+    pub(crate) fn modal_loop_started(&mut self) {
+        self.lift_keys();
+        self.lift_buttons();
+        self.game.lift(self.motion.as_deref());
     }
 
     /// Releases capture (the release chord), lifting every key held: the rest of a hide the
@@ -589,6 +629,7 @@ impl Input {
         self.let_go_away();
         Reaction {
             capture_changed: self.capture.release(),
+            ..Reaction::default()
         }
     }
 
@@ -1611,5 +1652,57 @@ mod tests {
         assert_eq!(button_bit(4), BUTTON_SIDE);
         assert_eq!(button_bit(5), BUTTON_EXTRA);
         assert_eq!(button_bit(6), 0);
+    }
+
+    /// Seamless mode forwards the focus click without capturing input.
+    #[test]
+    fn seamless_input_forwards_focus_click_without_capturing() {
+        let pos = at((10.0, 10.0));
+        let now = 1_000_000_000;
+        let mut input = Input::new().with_seamless(true);
+        input.focus_gained(now);
+        let reaction = input.button_down(BUTTON_LEFT, now, &pos);
+        assert!(!reaction.capture_changed);
+        assert!(!input.is_captured());
+        assert_eq!(input.title_suffix(), " \u{2014} seamless input");
+        input.button_up(BUTTON_LEFT, &pos);
+        assert_eq!(
+            input.take(),
+            vec![pointer(20, 20, BUTTON_LEFT), pointer(20, 20, 0)]
+        );
+    }
+
+    /// Ctrl+Alt+Enter toggles full screen and lifts held modifier keys instead of sending Enter.
+    #[test]
+    fn ctrl_alt_enter_toggles_fullscreen_and_lifts_modifiers() {
+        let mut input = Input::new();
+        input.focus_gained(0);
+        assert!(!input.key(0xE0, true, false).toggle_fullscreen);
+        assert!(!input.key(0xE2, true, false).toggle_fullscreen);
+        let _ = input.take();
+        let reaction = input.key(0x28, true, false);
+        assert!(reaction.toggle_fullscreen);
+        assert!(!reaction.capture_changed);
+        let events = input.take();
+        assert!(events.contains(&ToHost::Key(KeyEvent::up(0xE0))));
+        assert!(events.contains(&ToHost::Key(KeyEvent::up(0xE2))));
+        assert!(!events.contains(&ToHost::Key(KeyEvent::down(0x28))));
+    }
+
+    /// Starting a Windows modal loop lifts held keys and buttons while keeping capture.
+    #[test]
+    fn modal_loop_start_lifts_held_keys_and_buttons() {
+        let pos = at((10.0, 10.0));
+        let mut input = Input::new();
+        input.focus_gained(0);
+        input.button_down(BUTTON_LEFT, 1_000_000_000, &pos);
+        input.key(0x04, true, false);
+        assert!(input.is_captured());
+        let _ = input.take();
+        input.modal_loop_started();
+        assert!(input.is_captured());
+        let events = input.take();
+        assert!(events.contains(&ToHost::Key(KeyEvent::up(0x04))));
+        assert!(events.contains(&pointer(20, 20, 0)));
     }
 }

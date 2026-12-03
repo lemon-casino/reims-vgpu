@@ -71,6 +71,9 @@ use windows_sys::Win32::System::Com::{
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::UI::Shell::TaskbarList;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    MSG as WinMsg, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE,
+};
 use windows_sys::core::{BOOL, GUID, HRESULT};
 
 use crate::capture::HostOs;
@@ -151,9 +154,10 @@ fn parse_loopback_input_url(raw: &str) -> Option<(SocketAddr, String)> {
     Some((addr, path.to_owned()))
 }
 
-/// Installs a Win32 message hook on SDL's UI thread when REIMS_GO_INPUT_URL and
-/// REIMS_GO_INPUT_TOKEN are set, forwarding non-keyboard WM_CHAR / WM_UNICHAR /
-/// WM_IME_CHAR text (remote IMEs, dictation, host IME commits) to the local host bridge.
+/// Initializes the local Unicode text forwarder thread when REIMS_GO_INPUT_URL and
+/// REIMS_GO_INPUT_TOKEN are set. The unified Win32 message hook registered by [`hook_messages`]
+/// dispatches non-keyboard WM_CHAR / WM_UNICHAR / WM_IME_CHAR text to it without colliding with
+/// modal-loop key lifting.
 pub(super) fn install_unicode_input_hook() {
     let Ok(url) = std::env::var("REIMS_GO_INPUT_URL") else {
         return;
@@ -175,8 +179,36 @@ pub(super) fn install_unicode_input_hook() {
     let _ = std::thread::Builder::new()
         .name("reims-vgpu.ime".into())
         .spawn(move || forward_unicode_loop(rx, addr, path, token));
+}
+
+/// The handle of SDL's window `window`, or null where SDL names none.
+///
+/// # Safety
+///
+/// On the UI thread, which made `window`, a window SDL has open.
+pub(super) unsafe fn handle_of(window: *mut SDL_Window) -> *mut c_void {
+    // SAFETY: SDL's window, on its thread (the caller's promise); the handle lives while SDL's
+    // window does.
+    unsafe {
+        SDL_GetPointerProperty(
+            SDL_GetWindowProperties(window),
+            SDL_PROP_WINDOW_WIN32_HWND_POINTER,
+            null_mut(),
+        )
+    }
+}
+
+/// Sets SDL's unified hook of the UI thread's window messages, chaining modal-loop key lifting
+/// (`WM_ENTERSIZEMOVE`, `WM_ENTERMENULOOP`) with the optional Unicode/IME input bridge.
+pub(super) fn hook_messages() {
     // SAFETY: called on SDL's UI thread right after SDL_Init(SDL_INIT_VIDEO).
-    unsafe { SDL_SetWindowsMessageHook(Some(unicode_message_hook), null_mut()) };
+    unsafe { SDL_SetWindowsMessageHook(Some(message_hook), null_mut()) };
+}
+
+/// Whether window message `message` starts a modal loop of Windows' over the window: moving or
+/// sizing it (`WM_ENTERSIZEMOVE`), or its system menu (`WM_ENTERMENULOOP`).
+fn starts_modal_loop(message: u32) -> bool {
+    message == WM_ENTERSIZEMOVE || message == WM_ENTERMENULOOP
 }
 
 /// Enqueues a UTF-16 code unit without blocking the Win32 message loop.
@@ -188,14 +220,30 @@ fn enqueue_utf16(unit: u16) {
     }
 }
 
-/// SDL Win32 message hook: forwards non-physical WM_CHAR / WM_UNICHAR / WM_IME_CHAR
-/// events to the local input bridge while leaving all physical keyboard events untouched.
-unsafe extern "C" fn unicode_message_hook(_userdata: *mut c_void, raw_msg: *mut SDL_MSG) -> bool {
-    if raw_msg.is_null() {
+/// Unified SDL Win32 message hook on the UI thread:
+/// 1. Lifts held guest keys/buttons immediately when a Windows modal loop starts
+///    (`WM_ENTERSIZEMOVE` / `WM_ENTERMENULOOP`), preventing stuck repeating keys.
+/// 2. When `REIMS_GO_INPUT_URL` is configured, forwards non-physical WM_CHAR / WM_UNICHAR /
+///    WM_IME_CHAR text to the local host bridge while leaving physical keyboard events untouched.
+unsafe extern "C" fn message_hook(_userdata: *mut c_void, raw_msg: *mut SDL_MSG) -> bool {
+    // SAFETY: SDL hands a Win32 MSG for the duration of the callback.
+    let Some(win_msg) = (unsafe { raw_msg.cast::<WinMsg>().as_ref() }) else {
+        return true;
+    };
+    if starts_modal_loop(win_msg.message) {
+        super::sdl_thread::sdl::modal_loop_started(win_msg.hwnd);
         return true;
     }
-    // SAFETY: SDL passes a valid pointer to Win32 MSG for the duration of the callback.
+    if UNICODE_TX.get().is_none() {
+        return true;
+    }
+    // SAFETY: same valid Win32 MSG layout.
     let msg = unsafe { &*raw_msg.cast::<Win32Msg>() };
+    handle_unicode_message(msg)
+}
+
+/// Handles non-physical WM_CHAR / WM_UNICHAR / WM_IME_CHAR text for the local input bridge.
+fn handle_unicode_message(msg: &Win32Msg) -> bool {
     match msg.message {
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = (msg.w_param & 0xFFFF) as u16;
@@ -562,5 +610,32 @@ mod tests {
             title.contains("Ctrl+Alt+Win") && !title.contains("Super"),
             "{title}"
         );
+    }
+
+    /// Moving or sizing the window and its system menu start a modal loop; the loops' ends and
+    /// other messages start none.
+    #[test]
+    fn moving_sizing_and_the_system_menu_start_modal_loops() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_SYSCOMMAND,
+        };
+        assert!(starts_modal_loop(WM_ENTERSIZEMOVE));
+        assert!(starts_modal_loop(WM_ENTERMENULOOP));
+        for other in [WM_EXITSIZEMOVE, WM_EXITMENULOOP, WM_KEYDOWN, WM_SYSCOMMAND] {
+            assert!(!starts_modal_loop(other), "{other:#x}");
+        }
+    }
+
+    /// The unified message hook lets SDL handle modal-loop starts and normal key events.
+    #[test]
+    fn the_hook_lets_sdl_handle_every_message() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
+        for message in [WM_ENTERSIZEMOVE, WM_ENTERMENULOOP, WM_KEYDOWN] {
+            // SAFETY: MSG is plain data, for which all zeroes is a valid value.
+            let mut msg: WinMsg = unsafe { std::mem::zeroed() };
+            msg.message = message;
+            // SAFETY: a valid MSG, on a thread with no window open.
+            assert!(unsafe { message_hook(null_mut(), (&raw mut msg).cast()) });
+        }
     }
 }

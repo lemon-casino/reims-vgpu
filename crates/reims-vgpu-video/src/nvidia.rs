@@ -32,7 +32,7 @@ mod decode;
 mod dl;
 mod error;
 mod external;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod layout;
 mod nvdec;
 mod nvenc;
@@ -42,7 +42,7 @@ mod zero_copy;
 
 pub use annex_b::{
     AnnexBCodec, AnnexBDecoder, AnnexBPicture, Bitstreams, DevicePlane, MemoryPlane, ReadBack,
-    ReadPlane,
+    ReadPlane, Unwritten,
 };
 pub use cuda::{DeviceInfo, Gpu, GpuSelector};
 pub use dl::LoadError;

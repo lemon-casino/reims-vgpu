@@ -97,7 +97,8 @@ enum {
 // unlock seed (rgfxSurfaceUnlockSeedExported), SubmitBatch's publish of a queue's ring,
 // OpenContext's doorbell page, on x86-64 CpuPats (RgfxPat.hpp), ZeroedBlocks (RgfxBlockZero.hpp),
 // Pool and PoolAddresses, which Features leaves out where the device has no pool (poolMemory),
-// PrivateBlocks, ImportAddresses, UnchangingPages and SoleHolderPages. Each bit is set by the
+// PrivateBlocks, ImportAddresses, UnchangingPages, SoleHolderPages and GpuTime, which Features
+// leaves out before macOS 26 (rgfxGpuTimeRelease, RgfxGpuTime.hpp). Each bit is set by the
 // change that lands its call.
 constexpr uint64_t kRgfxKextFeatureWord = kRgfxKextFeaturePagesBlock |
                                           kRgfxKextFeaturePagesChunked |
@@ -117,7 +118,8 @@ constexpr uint64_t kRgfxKextFeatureWord = kRgfxKextFeaturePagesBlock |
                                           kRgfxKextFeaturePrivateBlocks |
                                           kRgfxKextFeatureImportAddresses |
                                           kRgfxKextFeatureUnchangingPages |
-                                          kRgfxKextFeatureSoleHolderPages;
+                                          kRgfxKextFeatureSoleHolderPages |
+                                          kRgfxKextFeatureGpuTime;
 
 class RgfxAccelerator;
 class RgfxAcceleratorUserClient;
@@ -147,17 +149,19 @@ class ReimsGraphics;
 bool rgfxSurfaceLocksForget(void *cache, void *surface, UInt64 offset, bool releasing,
                             bool blockWired, void **wire = nullptr);
 // The surface `surface` of device cache `cache` (rgfxSurfaceLocksAttach), IOSurfaceID
-// `surfaceId`, has its block at `offset` cached (RgfxSurfaceCaches.hpp), the block's first page
-// mapped at `header`, which the kext keeps (and releases once the surface is cached no more) to
-// write its CPU generation at `genOffset`, 0 from here, and its clients at
-// kRgfxSurfaceClientsOffset, its count now from here (rgfxCacheNoteClients). The surface's
+// `surfaceId`, has its block at `offset` cached (RgfxSurfaceCaches.hpp), the block's header span
+// and hold page mapped at `header`, which the kext keeps (and releases once the surface is cached
+// no more) to write its CPU generation at `genOffset`, 0 from here, its hold word at
+// `holdOffset` (rgfxSurfaceHoldFrom), 0 from here, and its clients at kRgfxSurfaceClientsOffset,
+// its count now from here (rgfxCacheNoteClients). The surface's
 // memory is wired until then. Where the surface's previous block is cached still, a let-go's
 // attach of its pages in flight, waits for the answer first, as a lock does, with no deadline,
 // ending at `accel`'s device's stop or the thread's abort; a previous block's release
 // unanswered is the ask's to wait for (rgfxSurfaceCacheAwaitWriteBack), and goes on at once.
 // False, `header` the caller's and the table as it was, where it cannot be.
 bool rgfxSurfaceCacheAdd(RgfxAccelerator *accel, void *cache, void *surface, UInt64 offset,
-                         uint32_t surfaceId, IOMemoryMap *header, UInt32 genOffset);
+                         uint32_t surfaceId, IOMemoryMap *header, UInt32 genOffset,
+                         UInt64 holdOffset);
 // Whether the pages of IOSurface `surface` are still to take a write-back: a cached block of it
 // went, and the host copies its cache into them before it answers the block's release
 // (rgfxCacheWritingBack). Takes the locks' lock alone, which may be under the contexts' lock.
@@ -295,8 +299,8 @@ enum RgfxDeferAnswer {
 // For the new deferred block at `offset` of surface `surface` (retained by its entry), IOSurfaceID
 // `surfaceId`, made by context `context`, its holders mapping `size` bytes and the plane `length`:
 // makes the surface's device cache with the kext's control function, and records the block
-// cached and gating (RgfxSurfaceCaches.hpp), the block's first page mapped at `header`, which the
-// table keeps, its memory retained but not wired; then reads whether the surface is fresh, under
+// cached and gating (RgfxSurfaceCaches.hpp), the block's header span and hold page mapped at
+// `header` (its hold word at rgfxSurfaceHoldFrom(`size`)), which the table keeps, its memory retained but not wired; then reads whether the surface is fresh, under
 // a read-only lock of it. Where the ask listed the surface's `resident` pages (null for none) and
 // `task` maps the surface at `address`, a surface fresh but for those, proven
 // (RgfxDeferCarry.hpp), is fresh too: their wire, prepared with no fault under the read, is kept
@@ -375,6 +379,10 @@ public:
 	// Our own user client: the region-map + doorbell transport the bundle opens.
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
 	                       OSDictionary *properties, IOUserClient **handler) override;
+
+	// GPU time a client charged (RgfxGpuTime.hpp): summed into the device's busy time, whose share
+	// of each second the accelerator publishes (PerformanceStatistics). Any thread, no lock held.
+	void addGpuBusy(uint64_t ns);
 
 	// Reached from the user client. The BAR-2 device region to map into the Metal
 	// client's task (retained for the caller), and the doorbell write that wakes the
@@ -468,6 +476,11 @@ public:
 	void unnameSharedTexture(UInt64 name);
 	static UInt64 sharedTextureRefusals();
 	uint32_t featureExt() const;
+	// Whether the framebuffer took SURFACE_HOLD in DRIVER_FEATURES_EXT as it started the device
+	// (RgfxSurfaceHold.hpp): a read-write lock of a cached surface then waits while its block's
+	// hold word is raised, and a texture over a pages buffer may be posted answered. Read once
+	// the first context opens, from the register before that.
+	bool surfaceHold() const;
 
 	// The framebuffer on our PCI device (ReimsGraphics), retained for the caller, or nullptr
 	// before it is attached. A lookup that finds it names this accelerator on it by its path as

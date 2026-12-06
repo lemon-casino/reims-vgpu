@@ -54,6 +54,9 @@
 #include "../../kext/src/RgfxUserClientABI.hpp"
 #include "RgfxDoorbellPage.hpp"
 
+// The process's GPU time not yet handed to the kext (RgfxCommandObjects.mm).
+extern std::atomic<uint64_t> gRgfxGpuNsPending;
+
 namespace {
 // The largest object-lifecycle message the kext takes (ReimsGraphics::kLifecycleMessageMax):
 // half the control ring.
@@ -74,6 +77,9 @@ struct RgfxKextLink {
 	// The serializer, whose writes waiting go nowhere once the device stopped
 	// (rgfxKextWaitCompletions); null until it is made.
 	RgfxSerializer *serializer = nullptr;
+	// Whether the kext takes the process's GPU time with the completion thread's wait
+	// (kRgfxKextFeatureGpuTime, which it offers on macOS 26 and later alone).
+	bool gpuTime = false;
 };
 
 // The connection of the link at `context`, for a call into the kext, once the destroys the
@@ -247,6 +253,28 @@ bool rgfxKextSubmit(void *context, const void *message, uint32_t size, uint64_t 
 	return true;
 }
 
+// The control ring's answered post (RgfxRingWriter::setAnswered): a texture over a pages buffer,
+// posted with kRgfxSubmitAnswered, which returns once the device made it, so the process writes
+// the buffer's bytes only after the make (the kext's RgfxSurfaceHold.hpp). Its COMPLETE is the
+// create's alone, handed to no reader.
+bool rgfxKextSubmitAnswered(void *context, const void *message, uint32_t size,
+                            uint64_t *out_seqno, uint32_t *out_status)
+{
+	RgfxKextLink *link = static_cast<RgfxKextLink *>(context);
+	const uint64_t flags = kRgfxSubmitAnswered;
+	uint64_t seqno = 0;
+	uint32_t outCount = 1;
+	RgfxComplete complete = {};
+	size_t replySize = sizeof(complete);
+	if (IOConnectCallMethod(link->conn, kRgfxAccelMethodSubmit, &flags, 1, message, size, &seqno,
+	                        &outCount, &complete, &replySize) != KERN_SUCCESS)
+		return false;
+	if (out_status)
+		*out_status = replySize >= sizeof(complete) ? complete.status : kRgfxNoAnswer;
+	*out_seqno = seqno;
+	return true;
+}
+
 // The control ring's batch (RgfxRingWriter::setBatch): the messages it held (destroys, and the
 // creates and writes no one waits for that name no block), posted in one call
 // (kRgfxAccelMethodSubmitBatch), which they go before: how many the kext posted, from the first.
@@ -412,8 +440,12 @@ RgfxCompletionThread::WaitResult rgfxKextWaitCompletions(void *context, uint64_t
 {
 	io_connect_t conn = rgfxKextConn(context);
 	uint32_t outCount = 1;
-	kern_return_t kr =
-	    IOConnectCallScalarMethod(conn, kRgfxAccelMethodWaitCompletions, &last, 1, now, &outCount);
+	// The GPU time completed since the last wait goes with it where the kext takes it. The kext
+	// charges it before it sleeps, so a wait a signal breaks has charged it too.
+	const bool gpuTime = static_cast<RgfxKextLink *>(context)->gpuTime;
+	const uint64_t in[2] = {last, gpuTime ? gRgfxGpuNsPending.exchange(0) : 0};
+	kern_return_t kr = IOConnectCallScalarMethod(conn, kRgfxAccelMethodWaitCompletions, in,
+	                                             gpuTime ? 2 : 1, now, &outCount);
 	if (kr == KERN_SUCCESS)
 		return RgfxCompletionThread::kWoke;
 	if (kr == kIOReturnAborted)
@@ -1302,6 +1334,11 @@ RGFX_LOG_UNRECOGNIZED
 		    (_caps.features() & RGFX_FEATURE_PIPELINE_KEYS) != 0)
 			_controlRing->setShared(&rgfxKextSubmitShared);
 	}
+	// A texture over a pages buffer waits for the device's make, where the kext took the device's
+	// hold (kRgfxKextFeatureAnsweredCreates): a make over pages may copy their bytes out and
+	// back, and a write of the creating thread's after the create is the program's.
+	if ((_caps.kextFeatures() & kRgfxKextFeatureAnsweredCreates) != 0)
+		_controlRing->setAnswered(&rgfxKextSubmitAnswered);
 	_serializer = new RgfxSerializer(*_controlRing, _ids);
 	_link.serializer = _serializer;
 	_serializer->setQueueOpener(&rgfxKextQueueOpener, connContext);
@@ -1395,7 +1432,9 @@ RGFX_LOG_UNRECOGNIZED
 		             "RGFX: no slab thread; creates zero and frees let slabs go themselves");
 	// A block the kext has no room for is asked again once the slabs the process keeps went.
 	_region->setReclaim(&rgfxRegionReclaim, _slabs.get());
-	// The queues' completions, taken as the kext wakes the thread for them.
+	// The queues' completions, taken as the kext wakes the thread for them; the GPU time goes with
+	// each wait where the kext takes it (kRgfxKextFeatureGpuTime).
+	_link.gpuTime = (_caps.kextFeatures() & kRgfxKextFeatureGpuTime) != 0;
 	_completions = std::make_unique<RgfxCompletionThread>(&rgfxKextWaitCompletions, connContext);
 	if (!_completions->start()) {
 		os_log_error(rgfxLog(), "RGFX: no completion thread; waiters take the rings");

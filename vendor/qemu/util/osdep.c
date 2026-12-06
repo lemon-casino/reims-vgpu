@@ -300,7 +300,7 @@ int qemu_fcntl_addfl(int fd, int flag)
 
 bool qemu_has_direct_io(void)
 {
-#if defined(O_DIRECT) || defined(_WIN32)
+#ifdef O_DIRECT
     return true;
 #else
     return false;

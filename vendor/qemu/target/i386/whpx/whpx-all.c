@@ -3262,7 +3262,8 @@ static int whpx_migration_setup_notifier(NotifierWithReturn *notify,
     }
     if (runstate_is_running()) {
         error_setg(errp,
-                   "WHPX: live migration is not supported while the VM is running; stop the VM first");
+                   "WHPX: live migration is not supported while the VM is running; "
+                   "stop the VM first");
         return -1;
     }
     if (migrate_mode() != MIG_MODE_NORMAL ||
@@ -3306,11 +3307,14 @@ int whpx_init_vcpu(CPUState *cpu)
         unsigned non_normal_modes = (BIT(MIG_MODE__MAX) - 1) &
                                     ~BIT(MIG_MODE_NORMAL);
         error_setg(&whpx_migration_blocker,
-                   "WHPX: migration mode is not supported (only stopped-VM normal file suspend)");
-        migrate_add_blocker_modes(&whpx_migration_blocker, non_normal_modes,
-                                  &local_error);
-        if (local_error) {
-            error_propagate(&error_fatal, local_error);
+                   "WHPX: migration mode is not supported "
+                   "(only stopped-VM normal file suspend)");
+
+        if (migrate_add_blocker_modes(&whpx_migration_blocker,
+                                      non_normal_modes, &local_error) < 0) {
+            error_report_err(local_error);
+            ret = -EINVAL;
+            goto error;
         }
     }
     if (!whpx_migration_notifier_added) {
@@ -3530,6 +3534,23 @@ static void whpx_set_ssd(Object *obj, int value, Error **errp)
 }
 
 
+static void whpx_set_nested_virt(Object *obj, int value, Error **errp)
+{
+    struct whpx_state *whpx = &whpx_global;
+
+    switch (value) {
+    case ON_OFF_AUTO_ON:
+    case ON_OFF_AUTO_AUTO:
+        whpx->nested_virt_allowed = true;
+        break;
+    case ON_OFF_AUTO_OFF:
+        whpx->nested_virt_allowed = false;
+        break;
+    default:
+        g_assert_not_reached();
+    }
+}
+
 void whpx_arch_accel_class_init(ObjectClass *oc)
 {
     object_class_property_add_enum(oc, "ignore-unknown-msr", "OnOffAuto",
@@ -3546,6 +3567,11 @@ void whpx_arch_accel_class_init(ObjectClass *oc)
                                    &OnOffAuto_type_info, NULL, whpx_set_ssd);
     object_class_property_set_description(oc, "ssd",
         "Separate security domain");
+    object_class_property_add_enum(oc, "nested-virt", "OnOffAuto",
+                                   &OnOffAuto_type_info, NULL,
+                                   whpx_set_nested_virt);
+    object_class_property_set_description(oc, "nested-virt",
+        "Enable nested virtualization in WHPX partition");
 }
 
 /*
@@ -3862,7 +3888,8 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
     whpx_rdtsc_cap = processor_features.Bank0.RdtscpSupport;
     whpx_invpcid_cap = processor_features.Bank0.InvpcidSupport;
 
-    if (whpx_irqchip_in_kernel() && processor_features.Bank1.NestedVirtSupport) {
+    if (whpx->nested_virt_allowed && whpx_irqchip_in_kernel() &&
+        processor_features.Bank1.NestedVirtSupport) {
         memset(&prop, 0, sizeof(WHV_PARTITION_PROPERTY));
         prop.NestedVirtualization = 1;
         hr = whp_dispatch.WHvSetPartitionProperty(
@@ -3875,6 +3902,8 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
                         " hr=%08lx: going on without it", hr);
             processor_features.Bank1.NestedVirtSupport = 0;
         }
+    } else if (!whpx->nested_virt_allowed) {
+        processor_features.Bank1.NestedVirtSupport = 0;
     }
 
     /*
@@ -3996,11 +4025,32 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
         }
     }
 
-    hr = whp_dispatch.WHvSetPartitionProperty(
-        whpx->partition,
-        WHvPartitionPropertyCodeCpuidExitList,
-        cpuidExitList,
-        RTL_NUMBER_OF(cpuidExitList) * sizeof(UINT32));
+    /*
+     * When Hyper-V enlightenments are enabled, WHvRunVpExitReasonX64Cpuid
+     * returns DefaultResult* unchanged for leaves 0x40000000, 0x40000001 and
+     * 0x40000010. Omit them from CpuidExitList so Hyper-V answers directly
+     * without a userspace VMEXIT round-trip.
+     */
+    {
+        UINT32 filtered_cpuid_exit_list[RTL_NUMBER_OF(cpuidExitList)];
+        UINT32 cpuid_exit_count = 0;
+
+        for (size_t i = 0; i < RTL_NUMBER_OF(cpuidExitList); i++) {
+            UINT32 leaf = cpuidExitList[i];
+            if (whpx->hyperv_enlightenments_enabled &&
+                (leaf == 0x40000000 || leaf == 0x40000001 ||
+                 leaf == 0x40000010)) {
+                continue;
+            }
+            filtered_cpuid_exit_list[cpuid_exit_count++] = leaf;
+        }
+
+        hr = whp_dispatch.WHvSetPartitionProperty(
+            whpx->partition,
+            WHvPartitionPropertyCodeCpuidExitList,
+            filtered_cpuid_exit_list,
+            cpuid_exit_count * sizeof(UINT32));
+    }
 
     if (FAILED(hr)) {
         error_report("WHPX: Failed to set partition CpuidExitList hr=%08lx",

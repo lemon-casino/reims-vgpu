@@ -1031,6 +1031,18 @@
 // limit (VideoToolbox's `DataRateLimits`), not the rate control's peak alone.
 #define RGFX_VIDEO_ENCODE_HARD_LIMIT (1 << 0)
 
+// [`RgfxVideoEncodeSettings::flags`]: the guest sends frames in the order it codes them, each
+// at its own `frame_index`, its place in display order, which may come before the place of a
+// frame sent ahead of it: one frame ahead at most, as a B picture's encoder sends its reference
+// before it. The host codes each frame as it comes, at its place: a reference where the place
+// is past every place since the last keyframe, and a picture no other predicts from where it
+// is not; and its SPS says that one frame may come out of display order. Without it, each
+// frame's place is past the last one's. Taken from a host whose
+// [`RgfxVideoEncodeCaps::flags`](crate::wire::RgfxVideoEncodeCaps) has
+// [`RGFX_VIDEO_ENCODE_CAP_REORDERED`](crate::wire::RGFX_VIDEO_ENCODE_CAP_REORDERED) for the
+// codec.
+#define RGFX_VIDEO_ENCODE_REORDERED (1 << 1)
+
 // [`RgfxVideoEncodeSettings::entropy`]: H.264's CAVLC.
 #define RGFX_VIDEO_ENTROPY_CAVLC 1
 
@@ -1846,12 +1858,28 @@
 // it, and a host then says nothing of the bundle.
 #define RGFX_REG_GUEST_BUNDLE 84
 
-// `FEATURES_EXT`, RO: feature bits 64 to 95 the host offers, each of which the guest uses with no
-// take: a guest that sees one may send the messages it names, and the host carries out nothing
-// else for a guest that does, so a guest that never reads it gets the wire it had before. It
-// reads [`RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES`] where the host offers it; 0 from a host older
-// than it, as at any offset a host does not know. A write is ignored.
+// `FEATURES_EXT`, RO: feature bits 64 to 95 the host offers. The guest uses each with no take,
+// but those [`RGFX_REG_DRIVER_FEATURES_EXT`] takes ([`RGFX_FEATURE_EXT_SURFACE_HOLD`],
+// [`RGFX_FEATURE_EXT_DISPLAY_RATE`]): a guest that sees one of the others may send the messages
+// it names, and the host carries out nothing else for a guest that does, so a guest that never
+// reads it gets the wire it had before. It reads [`RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES`],
+// [`RGFX_FEATURE_EXT_SURFACE_HOLD`] and [`RGFX_FEATURE_EXT_DISPLAY_RATE`] where the host offers
+// them; 0 from a host older than it, as at any offset a host does not know. A write
+// is ignored. Bit 1 is offered by no host: hosts built before the hold word left the block's
+// header offered `SURFACE_HOLD` there, with the word in the header, and kexts built before it
+// take it; a write of it takes nothing, so such a kext and this host, or this kext and such a
+// host, take no hold.
 #define RGFX_REG_FEATURES_EXT 88
+
+// `DRIVER_FEATURES_EXT`, RW: the feature bits 64 to 95 the guest's driver took of those
+// `FEATURES_EXT` offers that are taken ([`RGFX_FEATURE_EXT_SURFACE_HOLD`],
+// [`RGFX_FEATURE_EXT_DISPLAY_RATE`]). A write takes the
+// bits written that `FEATURES_EXT` offers and that are taken, and a read answers the bits taken.
+// As at `DRIVER_FEATURES_LO`, a write while `STATUS` reads [`RGFX_STATUS_DRIVER_READY`] is
+// ignored, and a reset clears it. A guest that never writes it (the option ROM, a kext built
+// before it) gets the wire it had before; a host older than it reads 0 there and ignores a
+// write, as at any offset it does not know.
+#define RGFX_REG_DRIVER_FEATURES_EXT 92
 
 // `FEATURES_EXT` bit 0, feature bit 64, `SHARED_TEXTURE_NAMES`: ring 0 carries
 // [`RGFX_CMD_SHARED_TEXTURE_CREATE`], a process's texture another process may open
@@ -1860,6 +1888,71 @@
 // by which another process's new texture is the same host texture, and
 // [`RGFX_CMD_SHARED_TEXTURE_UNNAME`]. Every host offers it.
 #define RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES (1 << 0)
+
+// `FEATURES_EXT` bit 2, feature bit 66, `SURFACE_HOLD`, taken in
+// [`RGFX_REG_DRIVER_FEATURES_EXT`]. A host whose GPU's memory is its own (a device of one
+// memory) may make an image in place over guest pages it imports by their pointer by copying the
+// bytes under the image out and back around the image's first layout move, so a CPU write of
+// those bytes between the two copies is lost. Where the guest took it:
+// - **A cached surface's hold word.** The block of a surface with a device cache
+//   ([`RGFX_SURFACE_PAGES_CACHED`]) holds a 32-bit word in its own part, which no process maps:
+//   the first of the [`RGFX_SURFACE_HOLD_ROOM`] bytes right before its runs, at region offset
+//   `runs_offset - RGFX_SURFACE_HOLD_ROOM`, which the kext stores 0 into as it caches the block.
+//   So only the kext and the host write it. Before such a make over the block's pages the host
+//   raises it ([`RGFX_SURFACE_HOLD_RAISED`]), and after a full fence reads the surface's CPU
+//   generation in the block's header again: where it moved since the host decided on the make,
+//   the host lowers the word and makes nothing in place. Once the bytes are back it stores 0
+//   there. A block whose word would lie in its first [`RGFX_SURFACE_HOLD_ROOM`] bytes, where
+//   its header lies (its runs less than twice that past its start), has none, and gets no image
+//   made so over its pages. A read-write CPU lock stores the new generation, and after a full
+//   fence reads the word: while it is raised, the lock sets [`RGFX_SURFACE_HOLD_WAITED`] beside
+//   it and waits, looking again at the device's next vector or within 1 ms. So either the host
+//   reads the lock's generation and makes nothing in place, or the lock goes on once the bytes
+//   are back. A read-only lock waits for nothing.
+// - **Answered creates over pages.** A [`RGFX_CMD_TEXTURE_FROM_BUFFER`] or
+//   [`RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER`] over a buffer a [`RGFX_CMD_BUFFER_OVER_PAGES`]
+//   made (the host's refusal of it among them) is answered by an [`RGFX_EVT_COMPLETE`] of
+//   [`RGFX_STATUS_OK`] once carried out, the texture made or refused, and the guest's create
+//   waits for that answer, so the creating thread writes the buffer only after the make. Every
+//   such create is answered: the host answers a pages block before it imports the block's
+//   pages, and on Linux the import alone finds whether it goes by the pages' pointer, the kind
+//   of import a make copies out and back.
+//
+// A guest that does not take it gets no image made so over a cached surface's pages, and no
+// answer. The host offers it where its GPU's memory is its own. The x86-64 and arm64e kexts
+// take it.
+#define RGFX_FEATURE_EXT_SURFACE_HOLD (1 << 2)
+
+// The bytes of a cached surface's block right before its runs that hold its hold word
+// ([`RGFX_FEATURE_EXT_SURFACE_HOLD`]), a `u32` at their start: a page of the block's own part,
+// past the part its processes map, which no process maps.
+#define RGFX_SURFACE_HOLD_ROOM 4096
+
+// The hold word's bit the host raises around a make that copies the pages' bytes out and back
+// ([`RGFX_FEATURE_EXT_SURFACE_HOLD`]).
+#define RGFX_SURFACE_HOLD_RAISED (1 << 0)
+
+// The hold word's bit a read-write CPU lock sets beside [`RGFX_SURFACE_HOLD_RAISED`] while it
+// waits ([`RGFX_FEATURE_EXT_SURFACE_HOLD`]), which the host counts.
+#define RGFX_SURFACE_HOLD_WAITED (1 << 1)
+
+// `FEATURES_EXT` bit 3, feature bit 67, `DISPLAY_RATE`, taken in
+// [`RGFX_REG_DRIVER_FEATURES_EXT`]. Where the guest took it:
+// - **Other rates.** A display whose host screen lists other refresh rates at its size (a
+//   borderless window's screen) offers its sizes again at those below the screen's own, after
+//   its modes at the screen's rate, each more than 0.5 Hz from the screen's rate and from the
+//   others (`display::offered_modes`), and tells the guest with `DISPLAY_CHANGED` when they
+//   change, as for a change of its size.
+// - **The rate set.** Ring 0 carries [`RGFX_CMD_SET_DISPLAY_RATE`], the rate of the mode the
+//   guest set, which it sends after each `SET_SCANOUT` of a mode. The host paces the display's
+//   refreshes at that rate, its `VBLANK`s and the presents it answers at them among them, while
+//   the display offers a mode at that rate, and at its first mode's rate otherwise, at once
+//   when the display stops offering it.
+//
+// A guest that does not take it is offered each size at the first mode's rate alone, and its
+// display runs at that rate, as before. Every host offers it; the x86-64 and arm64e kexts take
+// it.
+#define RGFX_FEATURE_EXT_DISPLAY_RATE (1 << 3)
 
 // A [`RGFX_REG_GUEST_BUNDLE`] value's bundle field: the kext's own version's bundle is on disk,
 // and the accelerator registered for it.
@@ -2120,6 +2213,10 @@
 // Command `HIDDEN_PLACES` ([`RgfxHiddenPlaces`]), where the guest took
 // [`RGFX_FEATURE_POINTER_MOTION`]: not answered.
 #define RGFX_CMD_HIDDEN_PLACES 12
+
+// Command `SET_DISPLAY_RATE` ([`RgfxSetDisplayRate`]), where the guest took
+// [`RGFX_FEATURE_EXT_DISPLAY_RATE`]: answered by [`RGFX_EVT_COMPLETE`].
+#define RGFX_CMD_SET_DISPLAY_RATE 13
 
 // Event `COMPLETE` ([`RgfxComplete`]): a command's answer, with its `seqno`.
 #define RGFX_EVT_COMPLETE 256
@@ -2980,6 +3077,13 @@
 // shape the storage was made in; otherwise the shape is zeros.
 #define RGFX_EVT_SHARED_TEXTURE 1042
 
+// Event `SURFACE_HOLD_LOWERED` ([`RgfxSurfaceHoldLowered`], on the control completion ring,
+// `seqno` 0), where the guest took [`RGFX_FEATURE_EXT_SURFACE_HOLD`]: the host lowered the hold
+// word of the cached surface's block at `block_offset` after a read-write CPU lock set
+// [`RGFX_SURFACE_HOLD_WAITED`] beside it, so the lock looks at the word again. Posted with no
+// wait: one the ring has no room for is dropped, and the lock looks again within 1 ms.
+#define RGFX_EVT_SURFACE_HOLD_LOWERED 1043
+
 // A command buffer's status in [`RgfxCbComplete`]: finished with no error.
 #define RGFX_CB_OK 0
 
@@ -3587,6 +3691,10 @@
 // ([`RGFX_VIDEO_ENCODE_IN_PLACE`](crate::ops::video::RGFX_VIDEO_ENCODE_IN_PLACE)), a session of
 // no B pictures.
 #define RGFX_VIDEO_ENCODE_CAP_IN_PLACE (1 << 0)
+
+// [`RgfxVideoEncodeCaps::flags`]: the host takes frames in the order the guest codes them
+// ([`RGFX_VIDEO_ENCODE_REORDERED`](crate::ops::video::RGFX_VIDEO_ENCODE_REORDERED)).
+#define RGFX_VIDEO_ENCODE_CAP_REORDERED (1 << 1)
 
 // A pipeline reflection reply's status: the pipeline was created.
 #define RGFX_PIPELINE_OK 0
@@ -8280,6 +8388,20 @@ typedef struct {
   uint32_t on;
 } RgfxSetDisplayPower;
 
+// `SET_DISPLAY_RATE`: the mode the guest set on display `display` runs at `refresh_mhz`
+// thousandths of a hertz, a rate of a mode the display offered it
+// ([`RGFX_FEATURE_EXT_DISPLAY_RATE`]). The guest sends it after each `SET_SCANOUT` of a mode.
+// The host paces the display's refreshes at that rate while the display offers a mode at it, and
+// at its first mode's rate otherwise; a reset forgets it.
+typedef struct {
+  // [`RGFX_CMD_SET_DISPLAY_RATE`].
+  RgfxMsgHeader header;
+  // The display's id.
+  uint32_t display;
+  // The rate of the mode set, in thousandths of a hertz.
+  uint32_t refresh_mhz;
+} RgfxSetDisplayRate;
+
 // `SET_SCANOUT`: the display shows `height` rows of `width` BGRA8 pixels, each row `stride`
 // bytes after the one before, from `offset` in the region. A `width` of 0 blanks the display.
 typedef struct {
@@ -8500,6 +8622,15 @@ typedef struct {
   // Zero.
   uint32_t reserved_24;
 } RgfxSurfaceFacts;
+
+// `SURFACE_HOLD_LOWERED`: the host lowered a cached surface's hold word that a lock waited on
+// ([`RGFX_EVT_SURFACE_HOLD_LOWERED`]).
+typedef struct {
+  // [`RGFX_EVT_SURFACE_HOLD_LOWERED`], `seqno` 0.
+  RgfxMsgHeader header;
+  // The region offset of the surface's block.
+  uint64_t block_offset;
+} RgfxSurfaceHoldLowered;
 
 // One command buffer an [`RGFX_OP_SURFACE_ORDER`]'s buffer runs after, or an
 // [`RGFX_OP_COMMIT_ORDER`]'s is committed after: the one at `seqno` on the submission ring of
@@ -8858,8 +8989,8 @@ typedef struct {
   // The most consecutive B pictures an encode takes
   // ([`RgfxVideoEncodeSettings::b_frames`](crate::ops::video::RgfxVideoEncodeSettings)).
   uint32_t max_b_frames;
-  // `RGFX_VIDEO_ENCODE_CAP_*`: [`RGFX_VIDEO_ENCODE_CAP_IN_PLACE`]. Zero from a host older
-  // than these.
+  // `RGFX_VIDEO_ENCODE_CAP_*`: [`RGFX_VIDEO_ENCODE_CAP_IN_PLACE`],
+  // [`RGFX_VIDEO_ENCODE_CAP_REORDERED`]. Zero from a host older than these.
   uint32_t flags;
   // Zero.
   uint32_t reserved_0c;
@@ -8927,9 +9058,10 @@ typedef struct {
 } RgfxVideoEncodeResult;
 
 // An encode session's settings, after an [`RgfxVideoOpEncode`] whose `settings_size` says so.
-// A change of the size, format, profile, level, entropy, B-frames, keyframe interval or colour
-// starts a new sequence: the next access unit is a keyframe with its parameter sets. The
-// bitrates, QPs, quality and frame rate apply from the next frame, with no keyframe.
+// A change of the size, format, profile, level, entropy, B-frames, keyframe interval, colour or
+// [`RGFX_VIDEO_ENCODE_REORDERED`] starts a new sequence: the next access unit is a keyframe with
+// its parameter sets. The bitrates, QPs, quality and frame rate apply from the next frame, with
+// no keyframe.
 typedef struct {
   // The coded picture's width, the sources' size: even.
   uint32_t width;
@@ -8976,7 +9108,8 @@ typedef struct {
   // The speed and quality trade, 0 the fastest to 100 the best, which the host maps onto its
   // API's presets.
   uint32_t quality;
-  // `RGFX_VIDEO_ENCODE_*` settings bits: [`RGFX_VIDEO_ENCODE_HARD_LIMIT`].
+  // `RGFX_VIDEO_ENCODE_*` settings bits: [`RGFX_VIDEO_ENCODE_HARD_LIMIT`],
+  // [`RGFX_VIDEO_ENCODE_REORDERED`].
   uint32_t flags;
   // The VUI's `colour_primaries` (ITU-T H.273), in the SPS the host packs.
   uint8_t color_primaries;

@@ -103,6 +103,9 @@ CXXFLAGS = -isysroot $(SDK) -mmacosx-version-min=11.0 -std=c++17 -Os \
 # categories whose primary class declares the conformance).
 OBJCXXFLAGS = -fobjc-arc -Wno-unguarded-availability-new -Wno-deprecated-declarations \
 	-Wno-objc-protocol-method-implementation
+# The macOS 27 SDK's names the ObjC++ files use, declared ahead of each file on an older SDK
+# (src/RgfxSdkCompat.h); compile lines only, as a link would take it as an unused argument.
+SDK_COMPAT = -include src/RgfxSdkCompat.h
 # The protocol-completeness diagnostics: a Metal protocol member a wrapper class leaves out is
 # a warning, never an error, so what is left shows on every build of the file. A member the
 # device does not support is not left out: it is marked RGFX_UNSUPPORTED (src/RgfxUnsupported.h),
@@ -180,7 +183,7 @@ $(BUILD)/obj/$(ARCH)/core/%.o: src/%.cpp $(HEADERS) $(WIRE)/reims_graphics_wire.
 
 $(BUILD)/obj/$(ARCH)/shell/%.o: src/%.mm $(HEADERS) $(WIRE)/reims_graphics_wire.h Makefile
 	@mkdir -p $(@D)
-	$(CXX) -arch $(ARCH) $(CXXFLAGS) $(OBJCXXFLAGS) $(PROTOCOL_FLAGS) -c $< -o $@
+	$(CXX) -arch $(ARCH) $(CXXFLAGS) $(OBJCXXFLAGS) $(SDK_COMPAT) $(PROTOCOL_FLAGS) -c $< -o $@
 
 $(BUILD)/obj/$(NATIVE)/core/%.o: src/%.cpp $(HEADERS) $(WIRE)/reims_graphics_wire.h Makefile
 	@mkdir -p $(@D)
@@ -188,7 +191,7 @@ $(BUILD)/obj/$(NATIVE)/core/%.o: src/%.cpp $(HEADERS) $(WIRE)/reims_graphics_wir
 
 $(BUILD)/obj/$(NATIVE)/shell/%.o: src/%.mm $(HEADERS) $(WIRE)/reims_graphics_wire.h Makefile
 	@mkdir -p $(@D)
-	$(CXX) -arch $(NATIVE) $(CXXFLAGS) $(OBJCXXFLAGS) $(PROTOCOL_FLAGS) -c $< -o $@
+	$(CXX) -arch $(NATIVE) $(CXXFLAGS) $(OBJCXXFLAGS) $(SDK_COMPAT) $(PROTOCOL_FLAGS) -c $< -o $@
 
 # The device's files keep the protocol diagnostics quiet (above).
 $(patsubst src/%.mm,$(BUILD)/obj/$(ARCH)/shell/%.o,$(wildcard src/RgfxMetalDevice*.mm)): \
@@ -332,6 +335,26 @@ $(STAGE_ATTRIBUTES_LIB): tests/stage_attributes.metal Makefile
 		-o $(BUILD)/stage_attributes.air
 	xcrun -sdk macosx metallib $(BUILD)/stage_attributes.air -o $@
 
+# The shell tests' functions of arguments under function constants (tests/predicated_arguments.metal),
+# built for macOS 26 and Metal 3.0 as the oracle probe that measured them was; never committed.
+PREDICATED_ARGUMENTS_LIB = $(BUILD)/predicated_arguments.metallib
+
+$(PREDICATED_ARGUMENTS_LIB): tests/predicated_arguments.metal Makefile
+	@mkdir -p $(@D)
+	xcrun -sdk macosx metal -c -std=metal3.0 -mmacosx-version-min=26.0 tests/predicated_arguments.metal \
+		-o $(BUILD)/predicated_arguments.air
+	xcrun -sdk macosx metallib $(BUILD)/predicated_arguments.air -o $@
+
+# The shell tests' functions of arguments at locations function constants give
+# (tests/undecided_locations.metal), built for macOS 26 and Metal 3.0; never committed.
+UNDECIDED_LOCATIONS_LIB = $(BUILD)/undecided_locations.metallib
+
+$(UNDECIDED_LOCATIONS_LIB): tests/undecided_locations.metal Makefile
+	@mkdir -p $(@D)
+	xcrun -sdk macosx metal -c -std=metal3.0 -mmacosx-version-min=26.0 tests/undecided_locations.metal \
+		-o $(BUILD)/undecided_locations.air
+	xcrun -sdk macosx metallib $(BUILD)/undecided_locations.air -o $@
+
 # The library of pipeline_reflection_check's c_atomic_texture case, of a language Metal 3.0 has not
 # (tools/oracle/oracle_reflection_31.metal); never committed.
 ORACLE_REFLECTION_31_LIB = $(BUILD)/oracle_reflection_31.metallib
@@ -422,10 +445,12 @@ $(VIDEO_DRIVER_TESTBIN): $(VIDEO_DRIVER_TESTOBJS) tests/video_driver_tests.cpp $
 		-framework IOSurface -framework CoreFoundation -o $@
 
 test: $(SER_TESTBIN) $(AIR_TESTBIN) $(AIR_LIB) $(AIR_OLD_LIB) $(AIR_11_LIB) $(AIR_REFLECTED) $(ORACLE_REFLECTION_LIB) \
-	$(ORACLE_OVERLAP_LIB) $(ORACLE_FNREFLECT_LIB) $(STAGE_ATTRIBUTES_LIB) \
+	$(ORACLE_OVERLAP_LIB) $(ORACLE_FNREFLECT_LIB) $(STAGE_ATTRIBUTES_LIB) $(PREDICATED_ARGUMENTS_LIB) \
+	$(UNDECIDED_LOCATIONS_LIB) \
 	$(SHELL_TESTBIN) $(CI_KERNEL) $(STITCHABLE) $(STITCH_CONSTANTS) $(PATCH_LIB) $(STAGE_IN_ORACLE_LIB) \
 	$(INHERIT_TESTBIN) \
 	$(MEMBERS_TESTBIN) $(VIDEO_TESTBIN) $(VIDEO_H265_TESTBIN) $(VIDEO_DRIVER_TESTBIN) $(BUNDLEBIN)
+	bash tests/bundle_exit_check.sh $(BUNDLEBIN) $(CORE_OBJ_ARCH) $(SHELL_OBJ_ARCH) $(VIDEO_OBJ_ARCH)
 	arch -$(ARCH) $(SER_TESTBIN)
 	RGFX_AIR_ARGUMENTS=$(AIR_LIB) RGFX_AIR_MODULE=$(AIR_MODULE) RGFX_AIR_ARGUMENTS_OLD=$(AIR_OLD_LIB) \
 		RGFX_AIR_ARGUMENTS_11=$(AIR_11_LIB) RGFX_ORACLE_REFLECTION=$(ORACLE_REFLECTION_LIB) \
@@ -436,6 +461,7 @@ test: $(SER_TESTBIN) $(AIR_TESTBIN) $(AIR_LIB) $(AIR_OLD_LIB) $(AIR_11_LIB) $(AI
 		RGFX_PATCH=$(PATCH_LIB) RGFX_ORACLE_OVERLAP=$(ORACLE_OVERLAP_LIB) \
 		RGFX_STAGE_IN_ORACLE=$(STAGE_IN_ORACLE_LIB) RGFX_ORACLE_FNREFLECT=$(ORACLE_FNREFLECT_LIB) \
 		RGFX_STAGE_ATTRIBUTES=$(STAGE_ATTRIBUTES_LIB) RGFX_STAGE_ATTRIBUTES_SRC=tests/stage_attributes.metal \
+		RGFX_PREDICATED_ARGUMENTS=$(PREDICATED_ARGUMENTS_LIB) RGFX_UNDECIDED_LOCATIONS=$(UNDECIDED_LOCATIONS_LIB) \
 		RGFX_ORACLE_FNREFLECT_SRC=tools/oracle/oracle_fnreflect.metal $(SHELL_TESTBIN)
 	arch -$(ARCH) $(INHERIT_TESTBIN) $(BUNDLEBIN)
 	arch -$(ARCH) $(MEMBERS_TESTBIN) $(BUNDLEBIN) tests/protocol_members.txt \

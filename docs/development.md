@@ -100,6 +100,109 @@ LICENSE                     the license, and LICENSES/ its texts (README.md, Lic
 A change that means to alter behaviour changes the tests that hold it in the same commit, so the
 diff shows exactly what changed for the guest and the host.
 
+## CI
+
+GitHub runs `.github/workflows/ci.yml` on each push to `development` and `master`, on pull
+requests, and by hand. Its runners have no GPU, so it runs the checks that need neither a GPU nor a
+guest. It is a check beside the lab's, not the gate for a merge (AGENTS.md, "Checking a change").
+GitHub runs nothing for a push whose last commit's message holds `[ci skip]`, as docs-only commits'
+do. A new run of a pull request, or one started by hand on another branch, cancels that ref's run
+in progress; on `development` and `master` a new run waits for the one in progress to end.
+
+| job | what it runs |
+|---|---|
+| Linux, cargo xtask check | `cargo xtask check`, its tests under nextest's `ci` profile (below) |
+| Linux, make check-ctl | `make check-ctl`, with Ubuntu's MinGW for the Windows clippy |
+| Linux, rustdoc | `cargo doc --document-private-items` with `-D warnings`, for Linux and for `x86_64-pc-windows-gnullvm` |
+| Linux, QEMU and its unit tests | `make qemu`, then the fork's unit tests and qtests the lab runs for it (`test-cutils`, `test-dsound-ring`, `test-audio-rate`, `test-whpx-mmio`, `test-reims-pointer`, `virtio-pci-caps-test`, `usb-hcd-xhci-test`) in that build |
+| Linux, device tests on lavapipe | the tests the `ci` profile leaves out, on Mesa's lavapipe in metal2vulkan's lavapipe image at the commit `Cargo.toml` pins, to which the job adds gcc and git from the image's own Arch Linux Archive date: every one but the tests `.github/lavapipe-expected-failures` names, each under its reason, must pass, and each of those must fail |
+| macOS, cargo xtask check --lints | every step of `cargo xtask check` but the tests, clippy for Linux among them |
+| macOS, cargo xtask check --tests | the check's tests, core's tests as `x86_64-apple-darwin` under Rosetta among them |
+| macOS, make check-ctl | `make check-ctl`, with Homebrew's `mingw-w64` |
+| macOS, rustdoc | `cargo doc --all-features --document-private-items` with `-D warnings` |
+| macOS, guest tests | `make -C guest test` on the `xcode-27` image, with its Xcode 27.2 and Metal compiler |
+| Windows, clippy and tests | in MSYS2's CLANG64 with the pinned nightly's `x86_64-pc-windows-gnullvm` host toolchain: clippy with every feature and with the tested features, and the tests of `reims-vgpu-graphics`, `reims-vgpu-vulkan`, `reims-vgpu-window`, `reims-vgpu` and `reims-vgpu-c` with the tested features |
+| Windows, make check-ctl | `make check-ctl` in CLANG64 |
+
+The tests run under nextest's `ci` profile (`.config/nextest.toml`), which the workflow selects with
+`NEXTEST_PROFILE=ci`: every test but those that make an rt device. The lavapipe job runs those with
+the profile's filter turned over (`--profile ci --ignore-default-filter -E 'not default()'`). The
+tests `#[ignore]` keeps for a hardware host stay ignored everywhere.
+
+What stays in the lab: the tests ignored for a hardware host (VA-API, NVDEC and NVENC,
+VideoToolbox, Direct3D 11, and their streams); the device tests on real GPUs, the Windows host's
+UHD 630 among them; every guest boot, with its gates and sample counts; the video conformance
+suite; the rebuilds of the metallibs, the option ROM and the kext sets; and every timing.
+
+rust-cache keeps each job's dependencies, saved from `development` alone, so a run of any other
+branch or of a pull request builds cold. A job whose target directories hold more than 4 GiB
+(`CACHE_TARGET_MAX_GIB`) saves cargo's home alone.
+
+The first green run's times, all cold (run 47245616506, 2026-12-04), beside the lab's warm figures
+of 2026-12-03 where the lab runs the same step:
+
+| job | cold on GitHub | warm in the lab |
+|---|---|---|
+| Linux, cargo xtask check | 9 min 1 s | lints 72-108 s, build 210 s |
+| Linux, make check-ctl | 5 min 22 s | 76 s |
+| Linux, rustdoc | 3 min 25 s | |
+| Linux, QEMU and its unit tests | 16 min 26 s | the fork's tests 249 s |
+| Linux, device tests on lavapipe | 5 min 43 s | |
+| macOS, cargo xtask check --lints | 9 min 53 s | Mac build 92 s |
+| macOS, cargo xtask check --tests | 15 min 14 s | |
+| macOS, make check-ctl | 6 min 13 s | 107 s |
+| macOS, rustdoc | 4 min 43 s | |
+| macOS, guest tests | 8 min 56 s | |
+| Windows, clippy and tests | 7 min 24 s | a cold base build on an i7-8700B, 560 s on 6 cores |
+| Windows, make check-ctl | 8 min 4 s | |
+
+## Releases
+
+`.github/workflows/release.yml` publishes reims-vgpu's binaries as GitHub releases, each day at
+08:00 UTC, from master's head:
+
+- A commit's version is its committer date in UTC and the first 7 characters of its hash:
+  `2026-12-05.c5bc54c`. `reims-ctl --version` and `reims-restore --version` print it, from
+  `REIMS_VGPU_VERSION` where the build is given it, as the workflow gives it, else from git, else
+  `unversioned` (`crates/reims-ctl/src/build_version.rs`).
+- Each day it makes a nightly release, tagged `nightly-<version>` and marked as a pre-release, and
+  on Mondays a weekly release of the same build too, tagged `<version>`, with GitHub's notes since
+  the last weekly. A weekly is also due on any day once the newest one is more than 7 days old,
+  so a week whose Monday run failed still gets one. A head that already has the release gets none
+  again. It then deletes, with
+  their tags, the nightlies published more than 7 days before, but the head's own, so an idle
+  master keeps one. Weeklies are never deleted.
+- Each release has an archive per platform, `reims-vgpu-<version>-<platform>.tar.gz` (a `.zip` on
+  Windows) for `linux-x86_64`, `linux-arm64`, `macos-arm64` and `windows-x86_64`, and
+  `SHA256SUMS`. An archive is what `scripts/install-ctl.sh` installs on that platform's GitHub
+  runner: `bin/` (reims-ctl, reims-restore, and reims-util where x86-64 VMs run) and `qemu/`, the
+  QEMU build with reims-vgpu's device, without the headers, static libraries and pkg-config files
+  its install holds for builds, which reims-ctl runs from beside its `bin/`
+  (`crates/reims-ctl/src/install.rs`, `packed_qemu`). `VERSION` names the commit and
+  vendor/qemu's, and `THIRD-PARTY.txt` lists what is not ours (on Windows, the MSYS2 packages
+  whose DLLs QEMU loads, with their licence texts in `third-party/`: each package's own, or where
+  it installs none, our copies of the texts its licence names, from `LICENSES/` and
+  `.github/third-party/`) and what the programs need from the system.
+- `.github/release.sh` holds the workflow's steps: the version, the packing, the check of an
+  archive unpacked with no install and no checkout, the notes, and the choice of the nightlies to
+  delete. Run `.github/release.sh` with no arguments for its usage.
+- A push that changes the workflow or `release.sh`, on any branch but master, runs it all as a
+  test, making no release and no tag and deleting nothing: it prints what each archive holds,
+  their checksums, the commands that would make the releases and the nightlies a scheduled run
+  would delete. It also builds the commit as a user does, with no version given, by
+  `scripts/install-ctl.sh` and then by that install's `reims-ctl update`, and fails unless their
+  `reims-ctl --version` and `reims-restore --version` print the archive's lines. Only the run on
+  the schedule, on master, publishes and deletes.
+- A push to `steelbrain/release-rehearsal` rehearses a publish for real: it makes the nightly's
+  release under the tag `rehearsal-<version>`, which the prune and the weekly's notes never take,
+  reads it back (a pre-release, its five files, its tag at the commit, one archive downloaded
+  against `SHA256SUMS`), then deletes it with its tag, whatever happened before, and reads back
+  that both are gone. It runs nowhere else.
+
+The workflow uses the run's own `GITHUB_TOKEN`, with `contents: write` in its publish job alone,
+and no other secret. macOS's binaries are ad-hoc signed and not notarized, which would need
+Apple's credentials.
+
 ## The Rust library
 
 [architecture.md](architecture.md) describes the crates, threads and locks, the raise and death
@@ -140,7 +243,7 @@ cargo xtask metallibs      # on a Mac: the Vulkan platform's metallibs and their
 | `header [--check]` | `include/reims_vgpu.h` from cbindgen; `--check` fails when the committed header drifts from cbindgen's output |
 | `dist` | the library as a plain library, below |
 | `metallibs` | the Vulkan platform's metallibs and their record, `metallibs.toml`, compiled on a Mac into `crates/reims-vgpu-vulkan/metallibs`, which a build elsewhere takes them from |
-| `check` | `testkit`, `header --check`, the records of the prebuilt option ROM and kext set, rustfmt, clippy and the tests ([architecture.md](architecture.md) 13.1); `--no-cargo` skips the cargo steps |
+| `check` | `testkit`, `header --check`, the records of the prebuilt option ROM and kext set, rustfmt, clippy and the tests ([architecture.md](architecture.md) 13.1); `--no-cargo` skips the cargo steps, `--lints` runs every step but the tests, and `--tests` the tests alone |
 
 `cargo xtask check` tests with every feature but `reims-vgpu-c/vulkan`, which puts the C API on the
 Vulkan platform, and lints with every feature too. On a Mac it also clippy-checks the Linux target,

@@ -6,6 +6,7 @@
 use reims_vgpu_vulkan::core::num::ToU64 as _;
 use reims_vgpu_vulkan::core::platform::{Handle as _, Platform};
 use reims_vgpu_vulkan::os::GuestRamFile;
+use reims_vgpu_vulkan::rt_platform::RestoreFence;
 use reims_vgpu_vulkan::{RtPlatform, rt_platform};
 
 use super::*;
@@ -172,19 +173,32 @@ impl ApiPlatform for RtPlatform {
         device.rt().has_unified_memory()
     }
 
+    /// The kind of memory the platform's imports of the host's pages lie in where it makes them
+    /// all by the pages' pointer (`reims_vgpu_vulkan::rt_platform::pages_memory_kind`).
+    fn pages_memory_kind(&self, device: &<Self as Platform>::Device) -> Option<&'static str> {
+        let _ = device;
+        reims_vgpu_vulkan::rt_platform::pages_memory_kind()
+    }
+
     /// rt's texture over the import's buffer in place alone, an image for views
     /// (`RtObj::<RtBuffer>::new_texture_in_place_for_views`): refused with rt's why where rt would
-    /// make it any other way.
+    /// make it any other way, and the kind of memory the refusal holds for where rt's cause comes
+    /// from the descriptor and that kind alone (`RtObj::<RtBuffer>::kind_only_memory`).
     fn shape_image_in_place(
         &self,
         device: &<Self as Platform>::Device,
         over: &<Self as Platform>::Buffer,
         desc: &TextureDesc,
-        offset: u64,
-        bytes_per_row: u64,
+        (offset, bytes_per_row): (u64, u64),
+        fence: &mut dyn RestoreFence,
     ) -> Result<<Self as Platform>::Texture, InPlaceRefused> {
         let _ = device;
-        (over.new_texture_in_place_for_views(desc, offset, bytes_per_row)).map_err(InPlaceRefused)
+        (over.new_texture_in_place_for_views(desc, offset, bytes_per_row, fence)).map_err(|why| {
+            InPlaceRefused {
+                why,
+                memory: over.kind_only_memory(why),
+            }
+        })
     }
 
     /// The first of the host's video arms that takes the device (`graphics::video_choice`): on
@@ -202,22 +216,51 @@ impl ApiPlatform for RtPlatform {
 /// rt's import of the `length` bytes of a pages block's view at `first`, as a no-copy buffer's is
 /// made and counted, known to `device` from now (`rt_platform::import_known`), a copy of the pages
 /// whose GPU writes are dropped where the block's process maps them read-only (`access`), which
-/// reads them once where they never change (`PagesAccess::Unchanging`): its GPU address, and what
-/// forgets it. A buffer over the view pinned at the address plus its offset is that range of it,
-/// at the guest's address. rt runs `then` once it freed the import.
+/// reads them once where they never change (`PagesAccess::Unchanging`): its GPU address, what
+/// forgets it, and what switches it between known and not ([`KnownSwitch`]). A buffer over the
+/// view pinned at the address plus its offset is that range of it, at the guest's address. rt
+/// runs `then` once it freed the import.
+///
+/// The switch forgets the block for now by taking its handle out of the device's known blocks
+/// (`KnownBlocks::forget`) and keeping it, so a pin at an address in the import finds no block
+/// and is made apart, and knows it again by putting that handle back (`KnownBlocks::know`), at the
+/// same address: the import holds its range while it lives, which the view's import buffer, held
+/// by whoever switches it, keeps it. The forget lets go of the kept handle too.
 fn import_view(
     device: &<RtPlatform as Platform>::Device,
     first: HostPtr,
     length: u64,
     access: PagesAccess,
     then: Box<dyn FnOnce() + Send>,
-) -> Option<(u64, Box<dyn FnOnce() + Send>)> {
+) -> Option<ViewImport> {
     let sel = "newBufferWithBytesNoCopy:length:options:deallocator:";
     let imported = rt_platform::import_known(device, sel, first, length, access, then);
     let (block, _, at) = imported?;
     let (known, id) = (device.known_blocks().clone(), block.id);
-    let forget: Box<dyn FnOnce() + Send> = Box::new(move || drop(known.forget(id)));
-    Some((at, forget))
+    drop(block);
+    // The block's handle while it is forgotten for now, to know it again by.
+    let parked = Arc::new(Mutex::new(None));
+    let (blocks, held) = (known.clone(), Arc::clone(&parked));
+    let forget: Box<dyn FnOnce() + Send> = Box::new(move || {
+        drop(blocks.forget(id));
+        drop(held.lock().take());
+    });
+    let switch: KnownSwitch = Arc::new(move |know| {
+        let mut parked = parked.lock();
+        match know {
+            false => {
+                if let Some(block) = known.forget(id) {
+                    *parked = Some(block);
+                }
+                false
+            }
+            true => match parked.take() {
+                Some(block) => known.know(block).is_some(),
+                None => known.at(at, 1).is_some_and(|(block, _)| block.id == id),
+            },
+        }
+    });
+    Some((at, forget, switch))
 }
 
 /// The files behind `map`'s ranges, registered while what this returns lives

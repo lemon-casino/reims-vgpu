@@ -1466,7 +1466,7 @@ enum Set {
 /// bits are, of its `a` of the first kind and of the second. What it holds is worked out from
 /// the slot's bits once, where it is made ([`Fields::of`]): worked out at each count and each
 /// walk, from a copy of the `Sets`, its two masks were read back as one 2-lane vector for a
-/// software popcount, the inner walk's hottest line (measured on ms01).
+/// software popcount, the inner walk's hottest line (measured on a Core i9-13900H).
 #[derive(Clone, Copy)]
 struct Sets<'s> {
     /// The slot.
@@ -1817,10 +1817,35 @@ mod tests {
     type Dec = GraphicsDecoder<FakePlatform>;
     type Device = <FakePlatform as Platform>::Device;
 
-    /// `MTLIndirectCommandTypeDraw | DrawIndexed | DrawPatches | DrawIndexedPatches`.
-    const RENDER_TYPES: u32 = 0xf;
-    /// `MTLIndirectCommandTypeConcurrentDispatch | ConcurrentDispatchThreads`.
+    /// `MTLIndirectCommandTypeDrawIndexed`, the one type the Vulkan platform's buffers hold.
+    const RENDER_TYPES: u32 = 2;
+    /// `MTLIndirectCommandTypeConcurrentDispatch | ConcurrentDispatchThreads`, which the Vulkan
+    /// platform refuses: a buffer of them is made where the script answers its make
+    /// ([`made_anyway`]).
     const COMPUTE_TYPES: u32 = 0x60;
+    /// The platform's indirect command buffer creator.
+    const MAKE: &str = "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:";
+
+    /// Scripts the next indirect command buffer's make to be made, though the Vulkan platform
+    /// refuses it, a compute one, so the decoder's handling of what follows stays covered.
+    fn made_anyway(p: &FakePlatform) {
+        p.script().push(MAKE, Step::value(()));
+    }
+
+    /// The CPU's takes of a render and a compute command, which the Vulkan platform answers nil.
+    const RENDER_AT: &str = "indirectRenderCommandAtIndex:";
+    const COMPUTE_AT: &str = "indirectComputeCommandAtIndex:";
+    /// The CPU's reset of a range, which the Vulkan platform carries out nowhere.
+    const RESET_RANGE: &str = "resetWithRange:";
+
+    /// Scripts every CPU take of a command, and every reset of a range, to be carried out, though
+    /// the Vulkan platform answers each take nil and resets nothing, so the decoder's records and
+    /// slots stay covered. A test that scripts one of them otherwise clears the script first.
+    fn cpu_encodes(p: &FakePlatform) {
+        for sel in [RENDER_AT, COMPUTE_AT, RESET_RANGE] {
+            p.script().always(sel, Step::value(()));
+        }
+    }
     const RENDER_PIPELINE: u64 = 100;
     const COMPUTE_PIPELINE: u64 = 101;
     const RENDER_ICB: u64 = 50;
@@ -1837,7 +1862,9 @@ mod tests {
             max_command_count: count,
             options: 0x200,
             command_types,
-            flags: RGFX_ICB_INHERIT_DEPTH_STENCIL_STATE | RGFX_ICB_INHERIT_CULL_MODE,
+            flags: RGFX_ICB_INHERIT_PIPELINE_STATE
+                | RGFX_ICB_INHERIT_DEPTH_STENCIL_STATE
+                | RGFX_ICB_INHERIT_CULL_MODE,
             max_vertex_buffer_bind_count: 2,
             max_fragment_buffer_bind_count: 1,
             max_kernel_buffer_bind_count: 3,
@@ -1920,10 +1947,14 @@ mod tests {
             assert_eq!(dec.decode(&device, b.as_bytes()).unwrap(), Ok(()));
         }
         for (id, types) in [(RENDER_ICB, RENDER_TYPES), (COMPUTE_ICB, COMPUTE_TYPES)] {
+            if types == COMPUTE_TYPES {
+                made_anyway(&p);
+            }
             let m = create(id, 1, types, 8);
             assert_eq!(dec.decode(&device, m.as_bytes()).unwrap(), Ok(()));
         }
         dec.end_message();
+        cpu_encodes(&p);
         (p, dec)
     }
 
@@ -1955,13 +1986,14 @@ mod tests {
         assert_eq!((answer.header.seqno, answer.status), (4, RGFX_STATUS_OK));
         assert_ne!(answer.gpu_resource_id, 0);
         let expected = IcbDesc {
-            command_types: 0xf,
+            command_types: 2,
             max_vertex_buffer_bind_count: 2,
             max_fragment_buffer_bind_count: 1,
             max_kernel_buffer_bind_count: 3,
             max_kernel_threadgroup_memory_bind_count: 31,
             max_scissor_rect_count: 1,
             max_viewport_count: 1,
+            inherit_pipeline_state: true,
             inherit_depth_stencil_state: true,
             inherit_cull_mode: true,
             ..IcbDesc::default()
@@ -1979,6 +2011,7 @@ mod tests {
         assert_eq!(stored.gpu_resource_id(), answer.gpu_resource_id);
         assert_eq!(stored.size(), 16);
         dec.end_message();
+        made_anyway(&p);
         let second = dec
             .icb_state(&device, create(22, 5, COMPUTE_TYPES, 4).as_bytes())
             .unwrap()
@@ -2791,8 +2824,12 @@ mod tests {
         for i in 0..3 {
             assert!(region.write(SLOTS + i * RENDER_STRIDE, &render_slot(&fixed, bindings)));
         }
-        let at = "indirectRenderCommandAtIndex:";
-        p.script().after(at, 1, Step::crash());
+        let at = RENDER_AT;
+        // The first take carried out, the second a death, the rest carried out.
+        p.script().clear();
+        p.script().push(at, Step::value(()));
+        p.script().push(at, Step::crash());
+        cpu_encodes(&p);
         let mark = p.call_log().mark();
         assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
         let taken: Vec<_> = calls(&p, mark).into_iter().map(|(sel, _)| sel).collect();
@@ -3123,6 +3160,9 @@ mod tests {
         let (p, mut dec) = setup_over(Arc::clone(&region));
         let device = p.device();
         for (id, types) in [(RENDER_ICB_2, RENDER_TYPES), (COMPUTE_ICB_2, COMPUTE_TYPES)] {
+            if types == COMPUTE_TYPES {
+                made_anyway(&p);
+            }
             let m = create(id, 1, types, 8);
             assert_eq!(dec.decode(&device, m.as_bytes()).unwrap(), Ok(()));
         }

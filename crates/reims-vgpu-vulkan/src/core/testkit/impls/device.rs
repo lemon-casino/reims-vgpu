@@ -51,7 +51,7 @@ pub const DMA_BUF_BUFFER: &str = "newBufferWithLength:options: (dma-buf, padding
 pub const EXPORTABLE_BUFFER: &str = "newBufferWithLength:options: (exportable)";
 
 /// The name the fake logs and scripts `GpuDevice::new_deferred_exportable_buffer_of_length` under
-/// for `SurfaceHandle::OpaqueFd`: no selector of Metal's names it.
+/// for `SurfaceHandle::Opaque`: no selector of Metal's names it.
 pub const DEFERRED_EXPORTABLE_BUFFER: &str = "newBufferWithLength:options: (deferred, exportable)";
 
 /// The name the fake logs and scripts `GpuDevice::new_deferred_exportable_buffer_of_length` under
@@ -64,7 +64,6 @@ pub const DEFERRED_DMA_BUF_BUFFER: &str =
 /// plane's pixel format, width, height and usage: no selector of Metal's names it.
 ///
 /// [`World::give_exported_surfaces`]: crate::core::testkit::objects::World::give_exported_surfaces
-#[cfg(unix)]
 pub const EXPORTED_SURFACE_PLANE: &str = "newExportedSurface (a plane)";
 
 /// What the fake's exported surface lies in ([`EXPORTED_SURFACE_PLANE`]): memory that exports
@@ -72,14 +71,12 @@ pub const EXPORTED_SURFACE_PLANE: &str = "newExportedSurface (a plane)";
 /// ([`World::copy_exported_surfaces`]), laid at the description's pitch and starts.
 ///
 /// [`World::copy_exported_surfaces`]: crate::core::testkit::objects::World::copy_exported_surfaces
-#[cfg(unix)]
 struct FakeSurfaceMemory {
     handle: crate::core::platform::resource::SurfaceHandle,
     in_place: bool,
     layout: Vec<crate::core::platform::resource::SurfacePlaneLayout>,
 }
 
-#[cfg(unix)]
 impl FakeSurfaceMemory {
     /// The memory of `desc`'s planes: one pitch, the widest plane's row rounded up to its
     /// multiple, the first plane at 0 and each after it on its start multiple past the one
@@ -116,7 +113,6 @@ impl FakeSurfaceMemory {
     }
 }
 
-#[cfg(unix)]
 impl crate::core::platform::resource::SurfaceMemory for FakeSurfaceMemory {
     fn export(&self) -> Result<crate::core::platform::resource::ExportedMemory, String> {
         Err("the fake's surface exports no memory".to_owned())
@@ -345,7 +341,6 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
     /// Logged and scripted under [`EXPORTABLE_BUFFER`], as no selector of Metal's names it, with
     /// the aligned byte after the length and options (0 for none); its buffer is
     /// `newBufferWithLength:options:`'s, which exports nothing.
-    #[cfg(unix)]
     fn new_exportable_buffer_of_length(
         &self,
         on: OnFault,
@@ -366,9 +361,13 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
     }
 
     /// Logged and scripted under [`DMA_BUF_BUFFER`], as no selector of Metal's names it, with the
-    /// aligned byte after the length and options (0 for none); its buffer is
-    /// `newBufferWithLength:options:`'s, which exports nothing.
-    #[cfg(unix)]
+    /// aligned byte after the length and options (0 for none). Where the world gives dma-buf
+    /// buffers memory (`World::give_dma_buf_memory`), on Linux, its bytes are a memfd's shared
+    /// mapping whatever its storage ([`dma_buf_backing`]), which its export hands out again
+    /// ([`Buffer::export_dma_buf`]); else its buffer is `newBufferWithLength:options:`'s, which
+    /// exports nothing.
+    ///
+    /// [`Buffer::export_dma_buf`]: crate::core::platform::resource::Buffer::export_dma_buf
     fn new_dma_buf_buffer_of_length_padding_unobserved(
         &self,
         on: OnFault,
@@ -384,17 +383,16 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
                 Arg::U64(options),
                 Arg::U64(aligned_byte.unwrap_or(0)),
             ],
-            |w| new_buffer(w, length, options, Backing::Fresh, None),
+            |w| new_buffer(w, length, options, dma_buf_backing(w, length), None),
         )
     }
 
-    /// Logged and scripted under [`DEFERRED_EXPORTABLE_BUFFER`] (`SurfaceHandle::OpaqueFd`) or
+    /// Logged and scripted under [`DEFERRED_EXPORTABLE_BUFFER`] (`SurfaceHandle::Opaque`) or
     /// [`DEFERRED_DMA_BUF_BUFFER`] (`SurfaceHandle::DmaBuf`), as no selector of Metal's names it,
     /// with the aligned byte after the length and options (0 for none); its buffer is
     /// [`DEFERRED_BUFFER`]'s, its memory not made until
     /// [`Buffer::make_memory`](crate::core::platform::resource::Buffer::make_memory) makes it,
     /// which exports nothing.
-    #[cfg(unix)]
     fn new_deferred_exportable_buffer_of_length(
         &self,
         on: OnFault,
@@ -404,7 +402,7 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
         handle: crate::core::platform::resource::SurfaceHandle,
     ) -> RaiseResult<Option<<FakePlatform as Platform>::Buffer>> {
         let sel = match handle {
-            crate::core::platform::resource::SurfaceHandle::OpaqueFd => DEFERRED_EXPORTABLE_BUFFER,
+            crate::core::platform::resource::SurfaceHandle::Opaque => DEFERRED_EXPORTABLE_BUFFER,
             crate::core::platform::resource::SurfaceHandle::DmaBuf => DEFERRED_DMA_BUF_BUFFER,
         };
         self.make(
@@ -432,7 +430,6 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
     /// ([`FakeSurfaceMemory`]); `None` where a plane's make answers none.
     ///
     /// [`World::give_exported_surfaces`]: crate::core::testkit::objects::World::give_exported_surfaces
-    #[cfg(unix)]
     fn new_exported_surface(
         &self,
         on: OnFault,
@@ -555,16 +552,18 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
         &self,
         compute_function: Option<&<FakePlatform as Platform>::Function>,
     ) -> Result<Option<<FakePlatform as Platform>::ComputePipeline>, NsErrorText> {
+        let function = compute_function.and_then(|f| match &f.state().model {
+            Model::Names(names) => names.first().cloned(),
+            _ => None,
+        });
         fatal(self.make_or_error(
             Policy::Fatal,
             "newComputePipelineStateWithFunction:error:",
             vec![Arg::opt(compute_function)],
             |w| {
-                Some(new_pipeline::<kind::ComputePipeline>(
-                    w,
-                    Space::COMPUTE_PIPELINE,
-                    None,
-                ))
+                let made = new_pipeline::<kind::ComputePipeline>(w, Space::COMPUTE_PIPELINE, None);
+                made.with_model_mut(|m: &mut PipelineModel| m.function.clone_from(&function));
+                Some(made)
             },
         ))
     }
@@ -927,17 +926,21 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
         )
     }
 
-    /// The value's resource index is the ICB's forced index.
+    /// The value's resource index is the ICB's forced index. Nil where the Vulkan platform
+    /// refuses the buffer ([`super::icb::the_platform_refuses`]), unless the script answers a
+    /// value for it.
     fn new_indirect_command_buffer(
         &self,
         desc: &IcbDesc,
         max_count: u64,
         options: u64,
     ) -> RaiseResult<Option<<FakePlatform as Platform>::Icb>> {
-        self.make(
+        let refused = super::icb::the_platform_refuses(desc, max_count);
+        self.make_unless_refused(
             Policy::Caught,
             "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:",
             vec![Arg::val(desc), Arg::U64(max_count), Arg::U64(options)],
+            refused,
             |w| {
                 Some(w.new_obj::<kind::Icb>(Model::Icb(IcbModel {
                     common: common(w, Some((Space::ICB, desc.resource_index))),
@@ -1098,6 +1101,30 @@ fn new_pipeline<C: super::super::objects::Kind>(
         common: common(w, Some((space, forced))),
         ..PipelineModel::default()
     }))
+}
+
+/// Where a dma-buf buffer's bytes come from: where `w` gives dma-buf buffers memory
+/// (`World::give_dma_buf_memory`), on Linux, a memfd's shared mapping of their own whatever the
+/// buffer's storage, which its export ([`Buffer::export_dma_buf`]) hands out again so that a
+/// write through the export lands in the bytes the device's work reads; else, and past the fake's
+/// largest buffer, as any buffer's.
+///
+/// [`Buffer::export_dma_buf`]: crate::core::platform::resource::Buffer::export_dma_buf
+#[cfg(target_os = "linux")]
+fn dma_buf_backing(w: &super::super::objects::World, length: u64) -> Backing {
+    if w.gives_dma_buf_memory()
+        && length <= FAKE_MAX_BYTES
+        && let Some(region) = RawRegion::shared(length)
+    {
+        return Backing::Region(region);
+    }
+    Backing::Fresh
+}
+
+/// Where a dma-buf buffer's bytes come from off Linux: as any buffer's.
+#[cfg(not(target_os = "linux"))]
+fn dma_buf_backing(_: &super::super::objects::World, _: u64) -> Backing {
+    Backing::Fresh
 }
 
 /// The fake device's capabilities when no test sets them: an Apple-silicon device that answers

@@ -40,10 +40,12 @@
 //! tablet on a qemu-xhci controller, since on ICH9's EHCI the guest stops re-arming a device's
 //! interrupt transfers under GPU load and its input freezes, with the host's USB devices the VM's
 //! settings give it beside them ([`crate::usb`]); the host's whole disks its settings give it, on
-//! the free AHCI ports ([`crate::disks`]); fixed PCI addresses (the AHCI controller, which
-//! holds OpenCore's image, the installer and, on SATA, the system disk, at slot 2, where
-//! OpenCore's boot entries name it; on NVMe, the system disk's controller at slot 10, and on
-//! virtio, its virtio-blk device at slot 6, [`DiskController`]); `isa-applesmc` with Apple's SMC
+//! the free AHCI ports ([`crate::disks`]); Q35's built-in unused SATA controller disabled
+//! (`sata=off`) and fixed PCI addresses (an `ich9-ahci` controller at slot 2 when SATA is needed
+//! by OpenCore, the installer, an AHCI/virtio system disk, or host disks — omitted on pure-NVMe
+//! VMs without installer or host disks, where OpenCore attaches over NVMe at slot 11; on NVMe, the
+//! system disk's controller at slot 10, and on virtio, its virtio-blk device at slot 6,
+//! [`DiskController`]); `isa-applesmc` with Apple's SMC
 //! key, [`OSK`]; VMX in the guest's CPU where the host's KVM offers it, for the guest's own VMs;
 //! `dump-guest-core=off`, which leaves guest RAM out of a core dump of QEMU: with it in, a
 //! crash's core takes the process tens of seconds to end. QEMU refuses the
@@ -81,7 +83,9 @@
 //!   device's `resolution`: one size for every window, or one for each, comma-separated, each
 //!   comma doubled on QEMU's line; 1920x1080 by default) and follows its window's size at the
 //!   rate of the host screen the window is on; borderless reaches every window as
-//!   `REIMS_VGPU_WINDOW_BORDERLESS`, and capture turned off as `REIMS_VGPU_WINDOW_CAPTURE=0`.
+//!   `REIMS_VGPU_WINDOW_BORDERLESS`, and the VM's refresh rate, where it has one, as
+//!   `REIMS_VGPU_WINDOW_REFRESH_RATE`, its hertz, which every display then offers each size at
+//!   alone, at most its screen's rate ([`crate::vm::Display::refresh_rate`]).
 //! - QEMU's `vmware-svga` (`graphics = "vmware-svga"`). The library then draws nothing, so the
 //!   window's and the GPU's variables are left out, and QEMU's own window, GTK's (`-display
 //!   gtk`), shows the display. Where QEMU's environment names no Wayland compositor or X server,
@@ -104,21 +108,28 @@
 //! and on Windows a pagefile-backed section, as the x86-64 machine's, committed whole as QEMU
 //! starts.
 //! On a Linux host it takes the host's USB devices as an x86-64 VM does, on that controller's
-//! bus ([`crate::usb::bus`]); it takes no host disk and no VMware SVGA. With audio on, under KVM,
+//! bus (usb.rs); it takes no host disk and no VMware SVGA. With audio on, under KVM,
 //! it has the same two virtio sound devices as an x86-64 VM, after the GPU, where QEMU puts them,
 //! and no HDA: arm64 macOS's AppleVirtIOSound drives them, on vendor/qemu's `virtio-sound-pci`
 //! whose capabilities vmapple links in address order, without which macOS 27's virtio transport
 //! never starts the device (docs/qemu.md, "arm64 guests: audio"). Under HVF and TCG, where no
 //! guest has booted with them yet, it has none.
 //!
-//! The x86-64 VM's xHCI controller, and on Linux the arm64 VM's, has seven ports (`p2=7,p3=7`),
-//! each taking a USB 2 and a USB 3 device:
-//! the keyboard, the tablet, and up to [`crate::vm::USB_DEVICES_MAX`] host devices, at their
-//! own speeds. Its 14 ports are within the 15 macOS numbers on one controller. QEMU's default of
-//! four would leave two: where a device takes the last free port, QEMU chains a full-speed hub
-//! there first (hw/usb/bus.c, `usb_claim_port`), on which a high-speed device does not attach,
-//! so one port stays free. With as many USB 2 ports as USB 3 ones no port is USB 2 alone: QEMU
-//! gives a device the first free port, and one freed goes to the back of the line.
+//! Each xHCI controller of a VM has seven ports (`p2=7,p3=7`), each taking a USB 2 and a USB 3
+//! device, so the host's devices run at their own speeds. Its 14 ports are within the 15 macOS
+//! numbers on one controller, and each controller numbers its own. QEMU's default of four would
+//! leave two beside the keyboard and the tablet: where a device takes the last free port, QEMU
+//! chains a full-speed hub there first (hw/usb/bus.c, `usb_claim_port`), on which a high-speed
+//! device does not attach, so one port of each controller stays free. With as many USB 2 ports as
+//! USB 3 ones no port is USB 2 alone: QEMU gives a device the first free port, and one freed goes
+//! to the back of the line.
+//!
+//! The x86-64 VM's first controller, `xhci`, has the keyboard, the tablet and four host devices.
+//! Given any host device, the VM has more controllers from its start, `xhci1` at slot 9 and on,
+//! six devices each, enough to leave [`crate::usb::FREE_AT_START`] ports free for devices given
+//! while it runs ([`crate::usb::controllers`]); given none, it has `xhci` alone, as before. On
+//! Linux the arm64 VM has the machine's own controller alone, with the same seven ports, the
+//! keyboard, the tablet and up to four host devices ([`crate::usb::devices_max`]).
 
 use crate::host::{Host, Os, Profile};
 use crate::vm::{DiskController, Graphics, Vm};
@@ -136,6 +147,41 @@ pub struct Invocation {
     pub env: Vec<(String, String)>,
     /// Variables removed from QEMU's environment.
     pub unset: Vec<String>,
+    /// Directories QEMU writes into that a start makes first, and so a VM that has never started
+    /// may lack ([`run_dirs`]); the printed script makes them too ([`Invocation::shell_script`]).
+    pub dirs: Vec<RunDir>,
+}
+
+/// A directory QEMU writes into, which a start makes before it runs QEMU (`runtime::start`'s
+/// `prepare_run`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunDir {
+    pub path: PathBuf,
+    /// Made the user's alone (0700), as a start makes the QMP socket's directory outside the VM's
+    /// ([`crate::os::private_dir`]).
+    pub private: bool,
+}
+
+/// The directories `vm`'s QEMU writes into that a start makes first: with its logs on, the logs
+/// directory, which its serial console's log goes in (`-serial file:`), and the QMP socket's
+/// where it is outside the VM's directory ([`crate::vm::qmp_socket_in`]). QEMU makes neither,
+/// and ends as it starts where one is missing.
+pub fn run_dirs(vm: &Vm) -> Vec<RunDir> {
+    let mut dirs = Vec::new();
+    if vm.config.logs.enabled {
+        dirs.push(RunDir {
+            path: vm.logs_dir(),
+            private: false,
+        });
+    }
+    let sock = vm.qmp_socket();
+    if let Some(d) = sock.parent().filter(|d| *d != vm.dir) {
+        dirs.push(RunDir {
+            path: d.to_path_buf(),
+            private: true,
+        });
+    }
+    dirs
 }
 
 pub struct Ctx {
@@ -147,6 +193,9 @@ pub struct Ctx {
     pub sound: crate::os::SoundDevices,
     /// Whether the host's KVM offers VMX to guests ([`crate::host::kvm_nested_vmx`]).
     pub nested_vmx: bool,
+    /// What an x86-64 guest's CPU line names in place of reims-ctl's own model on a host whose
+    /// CPU lacks AVX2 ([`crate::host::host_model_without_avx2`]); None on any other host.
+    pub model_without_avx2: Option<crate::host::HostModel>,
     /// Whether the guest's CPU lists the AVX-512 state components in CPUID leaf 0xD, QEMU's
     /// `x-avx512-xstate` ([`avx512_xstate`]).
     pub avx512_xstate: bool,
@@ -248,17 +297,23 @@ pub fn invocation(vm: &Vm, ctx: &Ctx) -> Result<Invocation> {
     if library && c.display.borderless {
         env.push(("REIMS_VGPU_WINDOW_BORDERLESS".into(), "1".into()));
     }
-    if library && !c.display.capture {
-        env.push(("REIMS_VGPU_WINDOW_CAPTURE".into(), "0".into()));
+    if let Some(hz) = c.display.refresh_rate.filter(|_| library) {
+        env.push(("REIMS_VGPU_WINDOW_REFRESH_RATE".into(), hz.to_string()));
     }
     if library && c.profile.gpu_choice(ctx.host) {
+        let dri_prime = c.gpu.dri_prime()?;
         if let Some((vendor, device)) = c.gpu.selected()? {
             // The GPU first, every other GPU and driver kept: Mesa's device-select layer reads
-            // MESA_VK_DEVICE_SELECT, the loader VK_LOADER_DEVICE_SELECT (crate::gpu).
-            env.push((
-                "MESA_VK_DEVICE_SELECT".into(),
-                format!("{vendor:04x}:{device:04x}"),
-            ));
+            // MESA_VK_DEVICE_SELECT, the loader VK_LOADER_DEVICE_SELECT (crate::gpu). A GPU
+            // whose IDs another GPU of the host has is named by its address instead, below:
+            // the library reads MESA_VK_DEVICE_SELECT before DRI_PRIME, and its IDs would name
+            // the first of the two.
+            if dri_prime.is_none() {
+                env.push((
+                    "MESA_VK_DEVICE_SELECT".into(),
+                    format!("{vendor:04x}:{device:04x}"),
+                ));
+            }
             env.push((
                 "VK_LOADER_DEVICE_SELECT".into(),
                 format!("{vendor:#06x}:{device:#06x}"),
@@ -271,6 +326,9 @@ pub fn invocation(vm: &Vm, ctx: &Ctx) -> Result<Invocation> {
             if let Some(id) = c.gpu.device_id {
                 env.push(("VK_LOADER_DEVICE_ID_FILTER".into(), format!("{id:#06x}")));
             }
+        }
+        if let Some(pci) = dri_prime {
+            env.push(("DRI_PRIME".into(), pci));
         }
     }
     for (k, v) in &c.extra_env {
@@ -291,6 +349,7 @@ pub fn invocation(vm: &Vm, ctx: &Ctx) -> Result<Invocation> {
         args: a,
         env,
         unset,
+        dirs: run_dirs(vm),
     })
 }
 
@@ -304,7 +363,7 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     let graphics = c.graphics();
     let mem = format!("{}M", c.memory_mib);
     let mut push = |xs: &[&str]| a.extend(xs.iter().map(|s| s.to_string()));
-    let mut machine = String::from("q35");
+    let mut machine = String::from("q35,sata=off");
     if c.profile.memfd_ram(ctx.host) {
         machine.push_str(",memory-backend=ram,dump-guest-core=off");
     } else if c.profile.section_ram(ctx.host) {
@@ -332,9 +391,17 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         ]);
     }
     push(&["-accel", c.profile.accel(ctx.host), "-m", &mem]);
+    // On a host whose CPU lacks AVX2, a VM on reims-ctl's own model runs on a model the host's CPU
+    // is, and the features of reims-ctl's model that the host has and that one lacks follow
+    // reims-ctl's flags, before the VM's own, less those the host lacks
+    // (crate::host::model_without_avx2). A VM's own model stays.
+    let own = ctx
+        .model_without_avx2
+        .as_ref()
+        .filter(|_| q.cpu_model == crate::vm::default_cpu_model());
     let mut cpu = format!(
         "{},kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on",
-        q.cpu_model
+        own.map_or(q.cpu_model.as_str(), |m| m.name)
     );
     // VMX lets the guest run VMs of its own (Hypervisor.framework, Docker). It is given only where
     // KVM offers it, so `check` never drops it with a warning. It is `vmx=on`, not `+vmx`, so a
@@ -356,9 +423,20 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         cpu.push_str(",model-id=");
         cpu.push_str(&brand.replace(',', ",,"));
     }
-    if !q.cpu_flags.trim().is_empty() {
+    for flag in own.iter().flat_map(|m| &m.flags) {
         cpu.push(',');
-        cpu.push_str(q.cpu_flags.trim());
+        cpu.push_str(flag);
+    }
+    // The VM's flags, without reims-ctl's own whose feature such a host lacks.
+    let dropped = |f: &str| own.is_some_and(|m| m.drop.iter().any(|d| d == f));
+    for flag in q
+        .cpu_flags
+        .trim()
+        .split(',')
+        .filter(|f| !f.is_empty() && !dropped(f))
+    {
+        cpu.push(',');
+        cpu.push_str(flag);
     }
     push(&["-cpu", &cpu]);
     push(&[
@@ -413,7 +491,11 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         memory.push_str(&format!(",slots={},form_factor={}", s.count, s.form_factor));
     }
     push(&["-smbios", &memory]);
-    push(&["-device", "ich9-ahci,id=sata,addr=0x2"]);
+    let needs_ahci =
+        q.controller() != DiskController::Nvme || q.installer.is_some() || !c.host_disks.is_empty();
+    if needs_ahci {
+        push(&["-device", "ich9-ahci,id=sata,addr=0x2"]);
+    }
     push(&[
         "-drive",
         &format!(
@@ -422,7 +504,14 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
             optp(&vm.path(&q.opencore))
         ),
     ]);
-    push(&["-device", "ide-hd,bus=sata.2,drive=opencore,bootindex=1"]);
+    if needs_ahci {
+        push(&["-device", "ide-hd,bus=sata.2,drive=opencore,bootindex=1"]);
+    } else {
+        push(&[
+            "-device",
+            "nvme,drive=opencore,serial=reims-oc,addr=0xb,bootindex=1",
+        ]);
+    }
     let mut disk = format!(
         "id=disk,if=none,format={},file={}",
         c.disk_format.as_str(),
@@ -442,12 +531,14 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     if q.installer.is_some() {
         disk.push_str(",cache.no-flush=on");
     }
-    match q.disk_controller {
-        // `discard=unmap` passes the guest's TRIMs to the image, which frees their space. QEMU's
-        // NVMe controller needs a serial, and without an address takes slot 3, virtio-net's.
+    match q.controller() {
+        // On SATA's drive options: the guest's TRIMs are dropped, as SATA's are, since passed to
+        // the image they held the guest's disk for seconds on btrfs (docs/qemu.md, "x86-64 macOS
+        // guests: the disk on NVMe"). QEMU's NVMe controller needs a serial, and without an
+        // address takes slot 3, virtio-net's.
         DiskController::Nvme => push(&[
             "-drive",
-            &format!("{disk},discard=unmap"),
+            &disk,
             "-device",
             "nvme,drive=disk,serial=reims-ctl,addr=0xa",
         ]),
@@ -457,9 +548,9 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
             "-device",
             &format!("ide-hd,bus=sata.{},drive=disk,rotation_rate=1", q.disk_port),
         ]),
-        // At the first slot no other device takes, with NVMe's `discard=unmap`, and an iothread
-        // of its own (`io0`), which runs the disk's requests and their completions outside QEMU's
-        // main loop.
+        // At the first slot no other device takes, with `discard=unmap`, which passes the guest's
+        // TRIMs to the image and frees their space, and an iothread of its own (`io0`), which runs
+        // the disk's requests and their completions outside QEMU's main loop.
         DiskController::Virtio => push(&[
             "-object",
             "iothread,id=io0",
@@ -516,17 +607,20 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         "-device",
         "qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=7,p3=7",
     ]);
+    // With any USB device chosen, the controllers after the first that hold them and the ports
+    // a start leaves free (crate::usb::controllers).
+    for i in 1..crate::usb::controllers(c.profile, c.usb.len()) {
+        push(&["-device", &crate::usb::more_controller_arg(i)?]);
+    }
     push(&[
         "-device",
         "usb-kbd,id=kbd,bus=xhci.0",
         "-device",
         "usb-tablet,id=tablet,bus=xhci.0",
     ]);
-    for u in &c.usb {
-        push(&[
-            "-device",
-            &crate::usb::device_arg(u, crate::usb::bus(c.profile))?,
-        ]);
+    let buses = crate::usb::start_buses(c.profile, c.usb.len());
+    for (u, bus) in c.usb.iter().zip(&buses) {
+        push(&["-device", &crate::usb::device_arg(u, bus)?]);
     }
     if c.audio.enabled {
         let sound = virtio_sound(vm, ctx, Some(("0x7", "0x8")));
@@ -671,11 +765,9 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     // devices after them.
     if ctx.host.os == Os::Linux {
         push(&["-global", "qemu-xhci.p2=7", "-global", "qemu-xhci.p3=7"]);
-        for u in &c.usb {
-            push(&[
-                "-device",
-                &crate::usb::device_arg(u, crate::usb::bus(c.profile))?,
-            ]);
+        let buses = crate::usb::start_buses(c.profile, c.usb.len());
+        for (u, bus) in c.usb.iter().zip(&buses) {
+            push(&["-device", &crate::usb::device_arg(u, bus)?]);
         }
     }
     push(&[
@@ -832,13 +924,20 @@ impl Invocation {
         cmd
     }
 
-    /// A POSIX shell script that runs it, an option and its value to a line.
+    /// A POSIX shell script that runs it, an option and its value to a line, after making the
+    /// directories it writes into ([`Invocation::dirs`]), so it runs as printed on a VM that has
+    /// never started.
     pub fn shell_script(&self, comment: &str) -> String {
         let mut s = String::from("#!/bin/sh\n");
         for line in comment.lines() {
             s.push_str("# ");
             s.push_str(line);
             s.push('\n');
+        }
+        for d in &self.dirs {
+            let mode = if d.private { "-m 700 " } else { "" };
+            let path = quote(&d.path.to_string_lossy());
+            s.push_str(&format!("mkdir -p {mode}{path}\n"));
         }
         for k in &self.unset {
             s.push_str(&format!("unset {k}\n"));
@@ -924,7 +1023,7 @@ pub(crate) mod tests {
                     installer: None,
                     cpu_model: default_cpu_model(),
                     cpu_flags: default_cpu_flags(),
-                    disk_controller: DiskController::Ahci,
+                    disk_controller: Some(DiskController::Ahci),
                     disk_port: 3,
                 }),
                 vmapple: None,
@@ -946,6 +1045,7 @@ pub(crate) mod tests {
                 input: true,
             },
             nested_vmx: false,
+            model_without_avx2: None,
             avx512_xstate: false,
             smbios_memory_type: true,
             smbios_error_correction: Some(3),
@@ -1263,6 +1363,8 @@ pub(crate) mod tests {
                 "{a:?}"
             );
             assert!(!a.iter().any(|x| x.contains("xhci.0")), "{a:?}");
+            // The machine's own controller alone: arm64 VMs take four devices on it.
+            assert!(!a.iter().any(|x| x.starts_with("qemu-xhci,")), "{a:?}");
         }
     }
 
@@ -1295,7 +1397,7 @@ pub(crate) mod tests {
             "-name",
             "t",
             "-machine",
-            "q35,memory-backend=ram,dump-guest-core=off,max-ram-below-4g=1G",
+            "q35,sata=off,memory-backend=ram,dump-guest-core=off,max-ram-below-4g=1G",
             "-object",
             "memory-backend-memfd,id=ram,size=12288M,share=on,prealloc=on,prealloc-threads=6",
             "-accel",
@@ -1388,7 +1490,10 @@ pub(crate) mod tests {
         let w = unix_paths(&invocation(&q35_vm(), &ctx(windows)).unwrap().args);
         let mut want = unix_paths(&invocation(&q35_vm(), &ctx(linux())).unwrap().args);
         for (option, value) in [
-            ("-machine", "q35,memory-backend=ram,max-ram-below-4g=1G"),
+            (
+                "-machine",
+                "q35,sata=off,memory-backend=ram,max-ram-below-4g=1G",
+            ),
             ("-object", "memory-backend-ram,id=ram,size=12288M,share=on"),
             ("-accel", "whpx"),
         ] {
@@ -1399,6 +1504,50 @@ pub(crate) mod tests {
         assert!(!w.iter().any(|a| a.contains("dump-guest-core")));
     }
 
+    /// On a Windows host no drive names an AIO, so each takes QEMU's thread pool, as on Linux
+    /// and macOS: an x86-64 VM's on every controller, in either format and with the installer
+    /// attached or not, and an arm64 VM's (docs/qemu.md, "Windows hosts: the guest's disk").
+    #[test]
+    fn on_windows_no_drive_names_an_aio() {
+        let windows = Host {
+            os: Os::Windows,
+            arch: Arch::X86_64,
+        };
+        let aio = |a: &[String]| -> Vec<String> {
+            unix_paths(a)
+                .into_iter()
+                .filter(|x| x.contains("aio="))
+                .collect()
+        };
+        for controller in [
+            DiskController::Ahci,
+            DiskController::Nvme,
+            DiskController::Virtio,
+        ] {
+            for installer in [false, true] {
+                for raw in [false, true] {
+                    let mut vm = q35_vm();
+                    let q = vm.config.q35.as_mut().unwrap();
+                    q.disk_controller = Some(controller);
+                    if installer {
+                        q.installer = Some("/isos/BaseSystem.img".into());
+                    }
+                    if raw {
+                        vm.config.disk = "disk.img".into();
+                        vm.config.disk_format = ImageFormat::Raw;
+                    }
+                    let a = invocation(&vm, &ctx(windows)).unwrap().args;
+                    assert!(
+                        aio(&a).is_empty(),
+                        "{controller:?} {installer} {raw}: {a:?}"
+                    );
+                }
+            }
+        }
+        let a = invocation(&arm64_vm(), &arm64_ctx(windows)).unwrap().args;
+        assert!(aio(&a).is_empty(), "{a:?}");
+    }
+
     #[test]
     fn q35_on_linux_has_the_measured_devices() {
         let inv = invocation(&q35_vm(), &ctx(linux())).unwrap();
@@ -1406,7 +1555,7 @@ pub(crate) mod tests {
         for pair in [
             &[
                 "-machine",
-                "q35,memory-backend=ram,dump-guest-core=off,max-ram-below-4g=1G",
+                "q35,sata=off,memory-backend=ram,dump-guest-core=off,max-ram-below-4g=1G",
             ][..],
             &[
                 "-object",
@@ -1469,7 +1618,8 @@ pub(crate) mod tests {
     }
 
     /// The host's USB devices a VM is given are on its xHCI controller after the keyboard and
-    /// the tablet, each by its IDs, and by its port where it was chosen beside a twin.
+    /// the tablet, each by its IDs, and by its port where it was chosen beside a twin; with any
+    /// given, a second controller is there from the start, at slot 9, idle.
     #[test]
     fn usb_devices_are_passed_through_after_the_keyboard_and_tablet() {
         let mut vm = q35_vm();
@@ -1500,9 +1650,134 @@ pub(crate) mod tests {
                  hostbus=3,hostport=2.1",
             ]
         );
-        // None chosen: none passed through, on the same controller.
+        assert!(
+            has(
+                &a,
+                &[
+                    "-device",
+                    "qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=7,p3=7",
+                    "-device",
+                    "qemu-xhci,id=xhci1,addr=0x9,conditional-intr-mapping=on,p2=7,p3=7",
+                    "-device",
+                    "usb-kbd,id=kbd,bus=xhci.0",
+                ]
+            ),
+            "{a:?}"
+        );
+        assert!(!a.iter().any(|x| x.contains("bus=xhci1.0")), "{a:?}");
+        // None chosen: none passed through, and the first controller alone, as before.
         let a = invocation(&q35_vm(), &ctx(linux())).unwrap().args;
         assert!(!a.iter().any(|x| x.starts_with("usb-host")), "{a:?}");
+        assert_eq!(a.iter().filter(|x| x.starts_with("qemu-xhci")).count(), 1);
+    }
+
+    /// The q35 slot of each PCI device a command gives the machine, and the machine's own: 0 the
+    /// host bridge and 31 ICH9's LPC and SMBus functions. A device that names no slot is on a bus
+    /// of its own (AHCI's, a USB controller's, HDA's) or ISA's; one on the root bus without a
+    /// slot fails, since QEMU would give it the first free one, which a later device may name.
+    fn q35_slots(a: &[String]) -> Vec<u8> {
+        let mut slots = vec![0x00, 0x1f];
+        for (i, x) in a.iter().enumerate() {
+            if i == 0 || a[i - 1] != "-device" {
+                continue;
+            }
+            let opts: Vec<&str> = x.split(',').collect();
+            match opts.iter().find_map(|o| o.strip_prefix("addr=")) {
+                Some(addr) => {
+                    let slot = addr.trim_start_matches("0x").split('.').next().unwrap();
+                    slots.push(u8::from_str_radix(slot, 16).unwrap());
+                }
+                None => assert!(
+                    opts[0].starts_with("isa-")
+                        || opts
+                            .iter()
+                            .any(|o| o.starts_with("bus=") && *o != "bus=pcie.0"),
+                    "{x} has no slot"
+                ),
+            }
+        }
+        slots
+    }
+
+    /// An x86-64 VM's start has the xHCI controllers its USB devices need with four ports to
+    /// spare (usb::controllers), each after the first at its own slot from 9, below ICH9's, where
+    /// no other device of the machine is, whatever its settings: OpenCore on NVMe at 11 where no
+    /// installer or host disk brings AHCI back, or on AHCI at 2. The first four devices stay on
+    /// the first controller and the rest go six to a controller, in the settings' order.
+    #[test]
+    fn more_usb_controllers_take_free_slots_and_six_devices_each() {
+        let device = |i: usize| UsbDevice {
+            id: format!("1050:{i:04x}"),
+            port: None,
+            name: String::new(),
+        };
+        let max = crate::usb::devices_max(Profile::Q35X86_64);
+        for n in [5, 7, 11, 13, max] {
+            let mut vm = q35_vm();
+            vm.config.usb = (1..=n).map(device).collect();
+            // (audio, network, the disk's controller, an installer, a host disk)
+            for (audio, net, disk, installer, host_disk) in [
+                (true, true, DiskController::Nvme, false, false),
+                (false, false, DiskController::Nvme, false, false),
+                (true, true, DiskController::Nvme, true, false),
+                (true, true, DiskController::Nvme, false, true),
+                (true, true, DiskController::Virtio, false, false),
+                (false, true, DiskController::Ahci, true, true),
+            ] {
+                vm.config.audio.enabled = audio;
+                vm.config.network.enabled = net;
+                let q = vm.config.q35.as_mut().unwrap();
+                q.disk_controller = Some(disk);
+                q.installer = installer.then(|| "/isos/BaseSystem.img".into());
+                vm.config.host_disks = if host_disk {
+                    vec![HostDiskChoice {
+                        path: "/dev/disk/by-id/ata-WDC_WD40EFRX".into(),
+                        name: String::new(),
+                    }]
+                } else {
+                    vec![]
+                };
+                for g in [Graphics::ReimsVgpu, Graphics::VmwareSvga] {
+                    vm.config.graphics = Some(g);
+                    let a = invocation(&vm, &ctx(linux())).unwrap().args;
+                    let setup = format!("{n} {audio} {net} {disk:?} {installer} {host_disk} {g:?}");
+                    // Every slot is a slot of one device.
+                    let mut slots = q35_slots(&a);
+                    let all = slots.len();
+                    slots.sort_unstable();
+                    slots.dedup();
+                    assert_eq!(slots.len(), all, "{setup}: {a:?}");
+                    let controllers: Vec<&String> =
+                        a.iter().filter(|x| x.starts_with("qemu-xhci,")).collect();
+                    let k = crate::usb::controllers(Profile::Q35X86_64, n);
+                    assert_eq!(controllers.len(), k, "{setup}");
+                    for (i, c) in controllers.iter().enumerate().skip(1) {
+                        assert_eq!(**c, crate::usb::more_controller_arg(i).unwrap());
+                    }
+                    for i in 0..n {
+                        let want = match i {
+                            0..4 => "xhci.0".to_string(),
+                            _ => format!("xhci{}.0", 1 + (i - 4) / 6),
+                        };
+                        let arg = format!(
+                            "usb-host,id=usb-1050-{:04x},bus={want},vendorid=0x1050,\
+                             productid={:#06x}",
+                            i + 1,
+                            i + 1
+                        );
+                        assert!(a.contains(&arg), "{setup}: {arg} in {a:?}");
+                    }
+                }
+            }
+        }
+        let mut vm = q35_vm();
+        vm.config.usb = (1..=max).map(device).collect();
+        let a = invocation(&vm, &ctx(linux())).unwrap().args;
+        assert!(
+            a.iter()
+                .any(|x| x.starts_with("qemu-xhci,id=xhci16,addr=0x1a,")),
+            "{a:?}"
+        );
     }
 
     /// The host's disks a VM is given follow its own disks, each on a free AHCI port: a raw
@@ -1728,6 +2003,73 @@ pub(crate) mod tests {
             !arm.args.iter().any(|a| a.contains("model-id")),
             "{:?}",
             arm.args
+        );
+    }
+
+    /// On a host whose CPU lacks AVX2 (a fake of its CPU's features, which
+    /// crate::host::model_without_avx2 reads), a VM on reims-ctl's own model names the host's
+    /// model, the features it adds come after reims-ctl's flags and the host's brand, and the
+    /// VM's flags follow without those the host lacks: on an Ivy Bridge-EP Xeon, the whole line
+    /// is the one the lane's boot ran (docs/qemu.md, "x86-64 macOS guests: the CPU model"). A VM
+    /// with a model of its own keeps it with nothing added, and a host with AVX2 changes nothing.
+    #[test]
+    fn a_host_without_avx2_names_its_own_model() {
+        let ivy_ep = [
+            "ssse3",
+            "sse4.2",
+            "popcnt",
+            "aes",
+            "pclmulqdq",
+            "arat",
+            "avx",
+            "xsave",
+            "xsaveopt",
+            "rdtscp",
+            "x2apic",
+            "tsc-deadline",
+            "f16c",
+            "rdrand",
+            "fsgsbase",
+            "smep",
+            "erms",
+            "pcid",
+            "spec-ctrl",
+        ];
+        let model = |has: &[&str]| crate::host::model_without_avx2(&|f| has.contains(&f));
+        let cpu = |vm: &Vm, model: Option<crate::host::HostModel>| {
+            let c = Ctx {
+                model_without_avx2: model,
+                cpu_brand: Some("Intel(R) Xeon(R) CPU E5-2697 v2 @ 2.70GHz".into()),
+                ..ctx(linux())
+            };
+            let inv = invocation(vm, &c).unwrap();
+            let i = inv.args.iter().position(|x| x == "-cpu").unwrap();
+            inv.args[i + 1].clone()
+        };
+        let vm = q35_vm();
+        assert_eq!(
+            cpu(&vm, model(&ivy_ep)),
+            "IvyBridge-IBRS,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,\
+             model-id=Intel(R) Xeon(R) CPU E5-2697 v2 @ 2.70GHz,+pcid,+ssse3,+sse4.2,+popcnt,\
+             +avx,+aes,+xsave,+xsaveopt,check"
+        );
+        // No AVX: reims-ctl's +avx is left out.
+        let no_avx: Vec<&str> = ivy_ep.into_iter().filter(|&f| f != "avx").collect();
+        let line = cpu(&vm, model(&no_avx));
+        assert!(line.starts_with("Westmere-IBRS,"), "{line}");
+        assert!(!line.contains("avx"), "{line}");
+        let tail = "kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,\
+                    model-id=Intel(R) Xeon(R) CPU E5-2697 v2 @ 2.70GHz";
+        let flags = default_cpu_flags();
+        assert_eq!(
+            cpu(&vm, None),
+            format!("{},{tail},{flags}", default_cpu_model())
+        );
+        let mut own = q35_vm();
+        own.config.q35.as_mut().unwrap().cpu_model = "Haswell-noTSX".into();
+        assert_eq!(
+            cpu(&own, model(&ivy_ep)),
+            format!("Haswell-noTSX,{tail},{flags}")
         );
     }
 
@@ -1987,17 +2329,29 @@ pub(crate) mod tests {
         }
     }
 
-    /// A disk moved to NVMe is on a controller of its own, off the AHCI controller.
+    /// A disk on NVMe is on a controller of its own at slot 10, with SATA's drive options; with
+    /// no installer or host disks, AHCI is omitted and OpenCore attaches over NVMe at slot 11.
     #[test]
     fn a_disk_on_nvme_has_a_controller_of_its_own() {
         let mut vm = q35_vm();
-        vm.config.q35.as_mut().unwrap().disk_controller = DiskController::Nvme;
+        vm.config.q35.as_mut().unwrap().disk_controller = Some(DiskController::Nvme);
         let a = invocation(&vm, &ctx(linux())).unwrap().args;
+        assert!(
+            !a.iter().any(|x| x.starts_with("ich9-ahci")),
+            "pure NVMe omits unused ich9-ahci: {a:?}"
+        );
+        assert!(has(
+            &a,
+            &[
+                "-device",
+                "nvme,drive=opencore,serial=reims-oc,addr=0xb,bootindex=1",
+            ]
+        ));
         assert!(has(
             &a,
             &[
                 "-drive",
-                "id=disk,if=none,format=qcow2,file=/vms/t/disk.qcow2,l2-cache-size=32M,discard=unmap",
+                "id=disk,if=none,format=qcow2,file=/vms/t/disk.qcow2,l2-cache-size=32M",
                 "-device",
                 "nvme,drive=disk,serial=reims-ctl,addr=0xa",
             ]
@@ -2006,10 +2360,38 @@ pub(crate) mod tests {
             !a.iter().any(|x| x.ends_with("drive=disk,rotation_rate=1")),
             "{a:?}"
         );
-        // The installer stays on AHCI, on port 4.
+        let mut slots: Vec<&str> = a
+            .iter()
+            .flat_map(|x| x.split(','))
+            .filter_map(|o| o.strip_prefix("addr="))
+            .collect();
+        assert!(slots.contains(&"0xa") && slots.contains(&"0xb"), "{a:?}");
+        let n = slots.len();
+        slots.sort_unstable();
+        slots.dedup();
+        assert_eq!(slots.len(), n, "{a:?}");
+        // The installer stays on AHCI, on port 4, bringing AHCI back for OpenCore and itself.
         vm.config.q35.as_mut().unwrap().installer = Some("/isos/BaseSystem.img".into());
         let a = invocation(&vm, &ctx(linux())).unwrap().args;
+        assert!(has(&a, &["-device", "ich9-ahci,id=sata,addr=0x2"]));
+        assert!(has(
+            &a,
+            &["-device", "ide-hd,bus=sata.2,drive=opencore,bootindex=1"]
+        ));
         assert!(has(&a, &["-device", "ide-hd,bus=sata.4,drive=installer"]));
+        assert!(!a.iter().any(|x| x.contains("serial=reims-oc")), "{a:?}");
+        // Host disks likewise bring AHCI back without an installer.
+        vm.config.q35.as_mut().unwrap().installer = None;
+        vm.config.host_disks.push(HostDiskChoice {
+            path: "/dev/disk/by-id/ata-WDC_WD40EFRX".into(),
+            name: String::new(),
+        });
+        let a = invocation(&vm, &ctx(linux())).unwrap().args;
+        assert!(has(&a, &["-device", "ich9-ahci,id=sata,addr=0x2"]));
+        assert!(has(
+            &a,
+            &["-device", "ide-hd,bus=sata.2,drive=opencore,bootindex=1"]
+        ));
     }
 
     /// A disk moved to virtio is a virtio-blk device of its own, off the AHCI controller, with
@@ -2017,7 +2399,7 @@ pub(crate) mod tests {
     #[test]
     fn a_disk_on_virtio_is_a_device_of_its_own() {
         let mut vm = q35_vm();
-        vm.config.q35.as_mut().unwrap().disk_controller = DiskController::Virtio;
+        vm.config.q35.as_mut().unwrap().disk_controller = Some(DiskController::Virtio);
         let a = invocation(&vm, &ctx(linux())).unwrap().args;
         assert!(has(
             &a,
@@ -2078,7 +2460,7 @@ pub(crate) mod tests {
         ] {
             for host in [linux(), windows] {
                 let mut vm = q35_vm();
-                vm.config.q35.as_mut().unwrap().disk_controller = controller;
+                vm.config.q35.as_mut().unwrap().disk_controller = Some(controller);
                 let a = invocation(&vm, &ctx(host)).unwrap().args;
                 let disk: Vec<&String> = a.iter().filter(|x| x.starts_with("id=disk,")).collect();
                 assert_eq!(disk.len(), 1, "{a:?}");
@@ -2123,14 +2505,13 @@ pub(crate) mod tests {
             1,
             "{a:?}"
         );
-        vm.config.q35.as_mut().unwrap().disk_controller = DiskController::Nvme;
+        vm.config.q35.as_mut().unwrap().disk_controller = Some(DiskController::Nvme);
         let a = invocation(&vm, &ctx(linux())).unwrap().args;
         assert!(has(
             &a,
             &[
                 "-drive",
-                "id=disk,if=none,format=qcow2,file=/vms/t/disk.qcow2,l2-cache-size=32M,cache.no-flush=on,\
-                 discard=unmap"
+                "id=disk,if=none,format=qcow2,file=/vms/t/disk.qcow2,l2-cache-size=32M,cache.no-flush=on"
             ]
         ));
     }
@@ -2156,14 +2537,14 @@ pub(crate) mod tests {
         assert!(has(&a, &["-device", "ide-hd,bus=sata.5,drive=installer"]));
         // On port 4 again where the disk is on a controller of its own, whatever its AHCI port.
         for d in [DiskController::Nvme, DiskController::Virtio] {
-            vm.config.q35.as_mut().unwrap().disk_controller = d;
+            vm.config.q35.as_mut().unwrap().disk_controller = Some(d);
             let a = invocation(&vm, &ctx(linux())).unwrap().args;
             assert!(
                 has(&a, &["-device", "ide-hd,bus=sata.4,drive=installer"]),
                 "{d:?}"
             );
         }
-        vm.config.q35.as_mut().unwrap().disk_controller = DiskController::Ahci;
+        vm.config.q35.as_mut().unwrap().disk_controller = Some(DiskController::Ahci);
         // The VM's copy of a DMG, in its directory.
         let q = vm.config.q35.as_mut().unwrap();
         q.installer = Some("installer.img".into());
@@ -2189,6 +2570,7 @@ pub(crate) mod tests {
             driver_file: Some("/icd/nvidia.json".into()),
             device_id: Some(0x2204),
             select: Some("10de:2204".into()),
+            pci: None,
             name: Some("NVIDIA GeForce RTX 3090".into()),
         };
         vm.config
@@ -2198,6 +2580,15 @@ pub(crate) mod tests {
         let env: BTreeMap<_, _> = inv.env.iter().cloned().collect();
         assert_eq!(env["REIMS_VGPU_LOG"], "trace");
         assert_eq!(env["REIMS_VGPU_WINDOW_BORDERLESS"], "1");
+        // No refresh rate set: none given, and the display offers its screen's.
+        assert!(!env.contains_key("REIMS_VGPU_WINDOW_REFRESH_RATE"));
+        for (hz, given) in [(60.0, "60"), (59.94, "59.94"), (120.0, "120")] {
+            let mut rated = q35_vm();
+            rated.config.display.refresh_rate = Some(hz);
+            let inv = invocation(&rated, &ctx(linux())).unwrap();
+            let env: BTreeMap<_, _> = inv.env.iter().cloned().collect();
+            assert_eq!(env["REIMS_VGPU_WINDOW_REFRESH_RATE"], given);
+        }
         // The GPU first, by its IDs, the loader limited to no driver.
         assert_eq!(env["MESA_VK_DEVICE_SELECT"], "10de:2204");
         assert_eq!(env["VK_LOADER_DEVICE_SELECT"], "0x10de:0x2204");
@@ -2213,6 +2604,38 @@ pub(crate) mod tests {
         assert!(!inv.unset.contains(&"REIMS_VGPU_LOG".to_string()));
     }
 
+    /// A GPU whose IDs another GPU of the host has is named by its PCI address, `DRI_PRIME`'s
+    /// `pci-` form, with its IDs to the loader and no `MESA_VK_DEVICE_SELECT`, which the library
+    /// reads first and whose IDs would name the first of the two (crate::gpu).
+    #[test]
+    fn a_gpu_another_of_its_ids_shares_the_host_with_is_named_by_its_address() {
+        let mut vm = q35_vm();
+        vm.config.gpu = Gpu {
+            driver_file: Some("/icd/radeon_icd.x86_64.json".into()),
+            device_id: Some(0x6798),
+            select: Some("1002:6798".into()),
+            pci: Some("0000:06:00.0".into()),
+            name: Some("AMD Radeon R9 200 / HD 7900 Series (RADV TAHITI)".into()),
+        };
+        let env: BTreeMap<_, _> = invocation(&vm, &ctx(linux()))
+            .unwrap()
+            .env
+            .into_iter()
+            .collect();
+        assert_eq!(env["DRI_PRIME"], "pci-0000_06_00_0");
+        assert_eq!(env["VK_LOADER_DEVICE_SELECT"], "0x1002:0x6798");
+        assert!(!env.contains_key("MESA_VK_DEVICE_SELECT"), "{env:?}");
+        assert!(!env.contains_key("VK_DRIVER_FILES"), "{env:?}");
+        vm.config.gpu.pci = None;
+        let env: BTreeMap<_, _> = invocation(&vm, &ctx(linux()))
+            .unwrap()
+            .env
+            .into_iter()
+            .collect();
+        assert_eq!(env["MESA_VK_DEVICE_SELECT"], "1002:6798");
+        assert!(!env.contains_key("DRI_PRIME"), "{env:?}");
+    }
+
     /// A GPU its settings name by its driver's manifest alone (a CPU implementation, a GPU
     /// another manifest reaches too, or a manifest given by its path; crate::gpu) limits the
     /// loader to that driver, keeping the GPU's device ID where the driver drives several. A
@@ -2224,6 +2647,7 @@ pub(crate) mod tests {
             driver_file: Some("/icd/radeon.json".into()),
             device_id: Some(0x744c),
             select: None,
+            pci: None,
             name: Some("AMD Radeon RX 7900 XTX (RADV NAVI31)".into()),
         };
         let env: BTreeMap<_, _> = invocation(&vm, &ctx(linux()))
@@ -2361,7 +2785,7 @@ pub(crate) mod tests {
         for pair in [
             &[
                 "-machine",
-                "q35,memory-backend=ram,dump-guest-core=off,max-ram-below-4g=1G",
+                "q35,sata=off,memory-backend=ram,dump-guest-core=off,max-ram-below-4g=1G",
             ][..],
             &["-vga", "none"],
             &[
@@ -2386,7 +2810,10 @@ pub(crate) mod tests {
             ..ctx(mac())
         };
         let a = invocation(&vm, &c).unwrap().args;
-        assert!(has(&a, &["-machine", "q35,max-ram-below-4g=1G"]), "{a:?}");
+        assert!(
+            has(&a, &["-machine", "q35,sata=off,max-ram-below-4g=1G"]),
+            "{a:?}"
+        );
         assert!(
             a.iter()
                 .any(|x| x.ends_with(",romfile=/a,,b/ReimsGraphics.rom,resolution=2560x1600")),
@@ -2443,33 +2870,6 @@ pub(crate) mod tests {
             gfx(&arm, &arm64_ctx(mac())),
             "reims-graphics-pci,id=gfx,displays=2,resolution=1920x1080,,1280x800"
         );
-    }
-
-    /// A VM whose capture setting is off gives the library's windows
-    /// `REIMS_VGPU_WINDOW_CAPTURE=0`, x86-64 and arm64 alike; with capture on, the default, the
-    /// variable is left out, and so it is on VMware SVGA, whose window is QEMU's.
-    #[test]
-    fn capture_off_reaches_the_library_s_windows() {
-        let capture = |vm: &Vm, c: &Ctx| {
-            invocation(vm, c)
-                .unwrap()
-                .env
-                .into_iter()
-                .find(|(k, _)| k == "REIMS_VGPU_WINDOW_CAPTURE")
-                .map(|(_, v)| v)
-        };
-        let mut vm = q35_vm();
-        assert!(vm.config.display.capture);
-        assert_eq!(capture(&vm, &ctx(linux())), None);
-        vm.config.display.capture = false;
-        assert_eq!(capture(&vm, &ctx(linux())).as_deref(), Some("0"));
-        assert_eq!(capture(&vm, &ctx(mac())).as_deref(), Some("0"));
-        vm.config.graphics = Some(Graphics::VmwareSvga);
-        assert_eq!(capture(&vm, &ctx(linux())), None);
-        let mut vm = arm64_vm();
-        assert_eq!(capture(&vm, &arm64_ctx(mac())), None);
-        vm.config.display.capture = false;
-        assert_eq!(capture(&vm, &arm64_ctx(mac())).as_deref(), Some("0"));
     }
 
     /// A VM of several displays gives reims-vgpu's device their count, and nothing else of the
@@ -2547,11 +2947,61 @@ pub(crate) mod tests {
             ],
             env: vec![("X".into(), "1 2".into())],
             unset: vec!["Y".into()],
+            dirs: vec![
+                RunDir {
+                    path: "/v/a b/logs".into(),
+                    private: false,
+                },
+                RunDir {
+                    path: "/run/r".into(),
+                    private: true,
+                },
+            ],
         };
         let s = inv.shell_script("hello");
         assert_eq!(
             s,
-            "#!/bin/sh\n# hello\nunset Y\nexport X='1 2'\nexec /q/qemu \\\n  -name 'a b' \\\n  -S \\\n  -m 8G\n"
+            "#!/bin/sh\n# hello\nmkdir -p '/v/a b/logs'\nmkdir -p -m 700 /run/r\nunset Y\n\
+             export X='1 2'\nexec /q/qemu \\\n  -name 'a b' \\\n  -S \\\n  -m 8G\n"
         );
+    }
+
+    /// The printed script makes the directories QEMU writes into before it runs QEMU, as a start
+    /// does, so it runs as printed on a VM that has never started: with its logs on, the logs
+    /// directory, which `-serial file:` names and QEMU does not make; and a QMP socket's outside
+    /// the VM's directory, the user's alone. With its logs off and the socket in the VM's
+    /// directory, it makes none.
+    #[test]
+    fn the_printed_script_makes_the_directories_qemu_writes_into() {
+        let ctx = ctx(linux());
+        let mut vm = q35_vm();
+        let script = invocation(&vm, &ctx).unwrap().shell_script("hello");
+        assert!(!script.contains("mkdir"), "{script}");
+        vm.config.logs.enabled = true;
+        let inv = invocation(&vm, &ctx).unwrap();
+        assert!(has(&inv.args, &["-serial", "file:/vms/t/logs/serial.log"]));
+        let script = inv.shell_script("hello");
+        // The logs directory as the host joins it: `/vms/t/logs`, and on Windows `/vms/t\logs`.
+        let want = format!(
+            "#!/bin/sh\n# hello\nmkdir -p {}\nunset ",
+            quote(&vm.logs_dir().to_string_lossy())
+        );
+        assert!(script.starts_with(&want), "{script}");
+        if cfg!(unix) {
+            assert!(script.contains("\nmkdir -p /vms/t/logs\n"), "{script}");
+        }
+        // A VM whose directory leaves no room for its socket's path has the socket in the
+        // runtime directory (vm::qmp_socket_in).
+        vm.dir = PathBuf::from(format!("/vms/{}", "t".repeat(100)));
+        let sock = vm.qmp_socket();
+        let runtime = sock.parent().unwrap();
+        assert_ne!(runtime, vm.dir);
+        let script = invocation(&vm, &ctx).unwrap().shell_script("hello");
+        let want = format!(
+            "\n# hello\nmkdir -p {}\nmkdir -p -m 700 {}\nunset ",
+            quote(&vm.logs_dir().to_string_lossy()),
+            quote(&runtime.to_string_lossy())
+        );
+        assert!(script.contains(&want), "{script}");
     }
 }

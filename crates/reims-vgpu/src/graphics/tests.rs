@@ -281,6 +281,31 @@ fn headless_over(
     raised: &Arc<AtomicU32>,
     platform: Arc<FakePlatform>,
 ) -> (GraphicsDevice<FakePlatform>, Arc<FakePlatform>) {
+    headless_paced(raised, platform, None)
+}
+
+/// A refresh rate at which a headless device's refresh thread runs no refresh during a test: a
+/// period of 1000 s.
+const NEVER_MHZ: u32 = 1;
+
+/// A headless graphics device and its platform, as [`headless_on`] makes them, whose display
+/// refreshes once in 1000 s ([`NEVER_MHZ`]): its refresh thread, which paces its refreshes by
+/// that rate from its start, runs none during a test. For a test whose present must meet no
+/// refresh of its display between its take and its show, which the device's own refreshes, at
+/// 60 Hz, can bring however short the test keeps that time.
+fn headless_unrefreshed(
+    raised: &Arc<AtomicU32>,
+) -> (GraphicsDevice<FakePlatform>, Arc<FakePlatform>) {
+    headless_paced(raised, Arc::new(FakePlatform::new()), Some(NEVER_MHZ))
+}
+
+/// A headless device on `platform`, as [`headless_over`] makes one, its display refreshing at
+/// `refresh_mhz` where given, else at 60 Hz ([`GraphicsConfig::headless_refresh_mhz`]).
+fn headless_paced(
+    raised: &Arc<AtomicU32>,
+    platform: Arc<FakePlatform>,
+    refresh_mhz: Option<u32>,
+) -> (GraphicsDevice<FakePlatform>, Arc<FakePlatform>) {
     let raised = Arc::clone(raised);
     let config = GraphicsConfig {
         callbacks: GraphicsCallbacks {
@@ -294,10 +319,21 @@ fn headless_over(
         memory_map: None,
         guest_arch: GuestArch::X86_64,
         doorbell_pages: false,
+        headless_refresh_mhz: refresh_mhz,
         ..GraphicsConfig::default()
     };
     let device = GraphicsDevice::with_platform(Arc::clone(&platform), config).unwrap();
     (device, platform)
+}
+
+/// A device of [`headless_unrefreshed`] runs no refresh of its own: none in six periods at the
+/// 60 Hz its display would otherwise refresh at
+#[test]
+fn an_unrefreshed_headless_device_runs_no_refresh_of_its_own() {
+    let raised = Arc::new(AtomicU32::new(0));
+    let (device, _platform) = headless_unrefreshed(&raised);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(device.control.presented[0].answers.refreshes(), 0);
 }
 
 /// The device's first call reserves the guest's texture resource ids, every id of the kext's
@@ -3383,12 +3419,14 @@ fn a_present_needs_the_surface_s_texture() {
 }
 
 /// A headless device, with no window to draw its presents, answers each at its show and logs its
-/// timing line there, at debug, as a window's device logs it at a refresh
+/// timing line there, at debug, as a window's device logs it at a refresh. Its display does not
+/// refresh during the test ([`headless_unrefreshed`]): a refresh between the present's take and
+/// its show would log it late as well
 #[test]
 fn a_headless_device_logs_each_present_s_timing_at_its_show() {
     let logs = reims_vgpu_vulkan::core::testkit::logs::capture();
     let raised = Arc::new(AtomicU32::new(0));
-    let device = headless(&raised);
+    let (device, _platform) = headless_unrefreshed(&raised);
     device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
     let mut guest = Guest::new(&device);
     assert_eq!(
@@ -5244,9 +5282,10 @@ fn a_held_walk_answered_its_submitted_holds_only_its_process_s_later_commits() {
 /// `sequencer`, `surface_order`): process 1's buffer that writes a surface, answered its
 /// `CB_SUBMITTED` and held in its walk, and process 2's buffer that reads the surface after it,
 /// naming it in its `SURFACE_ORDER` as the bundle does. The reader, taken with the writer still
-/// walking, begins only once the writer is committed (`surface_order`, "A buffer named before
-/// the host walks it"), and waits on the GPU for the writer's queue's surface timeline to reach
-/// the writer's seqno, the signal the writer's commit carries: the GPU runs the write first, as a
+/// walking, begins once the writer is prepared, and may be committed before it (`surface_order`,
+/// "A buffer named before the host walks it"), and waits on the GPU for the writer's queue's
+/// surface timeline to reach the writer's seqno, the signal the writer's commit carries, exactly
+/// once, wherever its commit falls against the writer's: the GPU runs the write first, as a
 /// Mac orders such accesses (docs/graphics-kext/dgpu-oracle.md, Q16). A write after another
 /// process's answered read is the same to the host: the bundle names the reader's queue and seqno
 /// from the surface's reader slots, and the host waits for a named buffer whichever slot named it
@@ -5291,7 +5330,7 @@ fn a_reader_in_another_process_waits_on_the_gpu_for_an_answered_writer() {
     );
 
     // Process 2's reader names the writer's queue at its seqno: taken with the writer's walk
-    // held, it is not committed.
+    // held, the writer is prepared, so the reader may be committed before it.
     let wait = RgfxSurfaceOrderWait {
         queue_obj_id: obj(1, 1),
         seqno: 1,
@@ -5305,18 +5344,14 @@ fn a_reader_in_another_process_waits_on_the_gpu_for_an_answered_writer() {
             (RGFX_OP_ENCODER_END, &[]),
         ],
     );
+    let mark = platform.call_log().mark();
     reader.send(&device, at(read, 1));
     std::thread::sleep(Duration::from_millis(50));
-    assert!(
-        platform.world().committed().is_empty(),
-        "the reader was committed before the writer it names"
-    );
 
-    // The writer's commit signals its timeline to its seqno, and the reader's, after it, waits on
-    // the GPU for that value.
-    let mark = platform.call_log().mark();
+    // The writer's commit signals its timeline to its seqno, and the reader, whichever was
+    // committed first, waits on the GPU for that value.
     gate.open();
-    committed(&platform, 2);
+    let committed_ids = committed(&platform, 2);
     let calls = platform.call_log().since(mark);
     let waits = events(&calls, WAIT);
     assert_eq!(
@@ -5329,6 +5364,21 @@ fn a_reader_in_another_process_waits_on_the_gpu_for_an_answered_writer() {
     assert!(
         signals.contains(&waits[0]),
         "the writer does not signal what the reader waits for: {signals:?} against {waits:?}"
+    );
+    // The wait is the reader's own command buffer's, encoded ahead of its work there, and that
+    // command buffer is the one committed: wherever its commit falls against the writer's, the
+    // GPU runs the write first.
+    let wait = (calls.iter()).find(|c| c.sel == WAIT).unwrap();
+    let work = (calls.iter())
+        .find(|c| c.obj == wait.obj && c.sel == "blitCommandEncoder")
+        .expect("the reader's blit encoder, on the command buffer that waits");
+    assert!(
+        wait.seq < work.seq,
+        "the reader's work comes before its wait"
+    );
+    assert!(
+        committed_ids.contains(&wait.obj),
+        "the command buffer that waits was not committed: {committed_ids:?}"
     );
     assert_eq!(
         ring_events(&platform, &mut writer, 1),
@@ -6402,9 +6452,10 @@ fn a_buffer_that_does_not_ask_rings_no_doorbell_behind_a_walk() {
 /// A queue's buffers decide their signals of its surface timeline, and note themselves taken, in
 /// their turns: a buffer of another queue that names the first of two buffers, sent while the
 /// first is still walked and the second, which holds no `SURFACE_ORDER`, has been walked whole
-/// beside it, begins only once the first is committed, and waits on the GPU for the first's
-/// signal. Had the second noted itself taken at its walk's end, the order would read the first
-/// as taken with no signal: the buffer would begin at once and wait for nothing
+/// beside it, begins once the first is prepared, and waits on the GPU for the first's signal,
+/// exactly once, though it may be committed before the first. Had the second noted itself taken
+/// at its walk's end, the order would read the first as taken with no signal: the buffer would
+/// begin at once and wait for nothing
 #[test]
 fn a_buffer_named_while_its_queue_s_later_buffer_is_walked_first_is_waited_for() {
     use reims_vgpu_graphics::ops::{
@@ -6459,12 +6510,8 @@ fn a_buffer_named_while_its_queue_s_later_buffer_is_walked_first_is_waited_for()
     let waiting = command_buffer_of(obj(1, 2), 200, &[(RGFX_OP_SURFACE_ORDER, wait.as_bytes())]);
     second.send(&device, at(waiting, 1));
     std::thread::sleep(Duration::from_millis(50));
-    assert!(
-        platform.world().committed().is_empty(),
-        "queue 2's buffer was committed before the buffer it names"
-    );
     gate.open();
-    committed(&platform, 3);
+    let committed_ids = committed(&platform, 3);
     let sels = platform.call_log().sels_since(mark);
     assert!(
         sels.contains(&SIGNAL),
@@ -6474,6 +6521,31 @@ fn a_buffer_named_while_its_queue_s_later_buffer_is_walked_first_is_waited_for()
         sels.iter().filter(|&&s| s == WAIT).count(),
         1,
         "queue 2's buffer does not wait for queue 1's buffer"
+    );
+    // Its one wait is for queue 1's buffer at seqno 1, on the timeline and at the value that
+    // buffer signals, and is encoded on queue 2's command buffer before its commit, so the GPU
+    // runs it after the named buffer wherever the two commits fall.
+    let calls = platform.call_log().since(mark);
+    let wait = (calls.iter()).find(|c| c.sel == WAIT).unwrap();
+    let waited = (wait.args[0].as_obj(), wait.args[1].as_u64());
+    assert_eq!(
+        waited.1,
+        Some(1),
+        "queue 2's buffer waits for another seqno"
+    );
+    assert!(
+        (calls.iter())
+            .filter(|c| c.sel == SIGNAL)
+            .any(|c| (c.args[0].as_obj(), c.args[1].as_u64()) == waited),
+        "queue 1's buffer does not signal what queue 2's waits for"
+    );
+    let commit = (calls.iter())
+        .find(|c| c.obj == wait.obj && c.sel == "commit")
+        .expect("the commit of the command buffer that waits");
+    assert!(wait.seq < commit.seq, "committed before its wait");
+    assert!(
+        committed_ids.contains(&wait.obj),
+        "the command buffer that waits was not committed: {committed_ids:?}"
     );
     for cb in [100, 101] {
         assert!(complete_until_event(&platform, &mut first), "no completion");
@@ -7490,7 +7562,7 @@ fn answer_of(guest: &mut Guest, seqno: u64) -> u32 {
 
 /// How many times [`eventually`] polls, a millisecond's sleep apart, for a state the device's
 /// own threads reach: at least a minute, since a loaded host starves those threads for seconds
-/// (a present's wait was not seen within 2,000 polls, 2.2 s and 3.3 s, on msi beside other
+/// (a present's wait was not seen within 2,000 polls, 2.2 s and 3.3 s, on a host beside other
 /// lanes' builds, where the test passes in under 0.4 s alone). A test that passes polls only
 /// until the state holds.
 pub(crate) const PATIENCE: u32 = 60_000;
@@ -7505,6 +7577,56 @@ pub(crate) fn eventually(mut done: impl FnMut() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(1));
     }
     done()
+}
+
+/// Runs `run` while a thread of the test's completes each command buffer committed on `p`
+/// meanwhile, in commit order, as a GPU done with its work: the `n`th it completes (from 0) with
+/// status Error and Metal's internal error (`MTLCommandBufferErrorInternal`, 1) where `errs(n)`,
+/// else Completed, its wait returning either way. `p`'s world completes no buffer at its commit
+/// (no auto-complete). The thread stops once `run` returns or panics. The video arms' tests of a
+/// pass or copy that ended in an error use it.
+pub(crate) fn completing<T>(
+    p: &FakePlatform,
+    errs: impl Fn(usize) -> bool + Sync,
+    run: impl FnOnce() -> T,
+) -> T {
+    use reims_vgpu_vulkan::core::platform::types::NsErrorText;
+    /// Stops the thread as `run` ends, a panic of its included: the scope joins the thread
+    /// before it hands the panic on.
+    struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let world = Arc::clone(p.world());
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut n = 0;
+            while !done.load(Ordering::SeqCst) {
+                for id in world.committed() {
+                    let (status, error) = match errs(n) {
+                        true => {
+                            let error = NsErrorText {
+                                domain: "MTLCommandBufferErrorDomain".to_owned(),
+                                code: 1,
+                                description: "Internal Error".to_owned(),
+                            };
+                            (CommandBufferStatus::ERROR, Some(error))
+                        }
+                        false => (CommandBufferStatus::COMPLETED, None),
+                    };
+                    if world.complete(id, status, error, CompleteOn::Caller) {
+                        n += 1;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let _stop = Stop(&done);
+        run()
+    })
 }
 
 unsafe extern "C" {
@@ -8873,6 +8995,81 @@ fn an_x86_64_guest_s_device_makes_no_shared_heap() {
     assert_eq!(heaps(GuestArch::Arm64), (2, 2), "both heaps");
 }
 
+/// An arm64 guest's heap texture size query and heap `TEXTURE_CREATE` of `RGB10A8_2P_XR10`
+/// (550), a two-plane XR10 format, reach the platform as the guest sent them. The guest's bundle
+/// makes textures of it under an Apple GPU's rules, in heaps too. The query is answered with the
+/// platform's size and alignment, and the texture is made at the guest's offset in a Private heap
+/// and in a Shared one. The decoder adds no refusal of the format: on the Vulkan platform, it
+/// waits only for metal2vulkan-runtime's texture of it, which neither sizes nor makes one yet
+/// (`rt-refused-texture-format-550`, answered `REFUSED`, which the guest answers with its own
+/// bound). Its sRGB twin (551) stays the runtime's typed refusal, answered `REFUSED` and taken by
+/// the guest's bound, as any shape the platform refuses (`decode`'s
+/// `heap_texture_sizes_are_the_devices`)
+#[test]
+fn a_two_plane_xr10_texture_is_sized_and_placed_in_a_heap_by_the_platform() {
+    const FORMAT: u32 = 550;
+    let platform = Arc::new(FakePlatform::new());
+    let config = GraphicsConfig {
+        guest_arch: GuestArch::Arm64,
+        ..GraphicsConfig::default()
+    };
+    let device = GraphicsDevice::with_platform(Arc::clone(&platform), config).unwrap();
+    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    let mut guest = Guest::new(&device);
+    let texture = RgfxTextureCreate::read_from_bytes(&texture_create(obj(3, 1), 0)).unwrap();
+    let query = RgfxHeapTextureSizeAndAlign {
+        header: RgfxMsgHeader {
+            r#type: RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN,
+            size: 0,
+            seqno: 0,
+        },
+        obj_id: obj(3, 1),
+        desc: RgfxTextureDescriptor {
+            pixel_format: FORMAT,
+            options: HEAP_PRIVATE,
+            ..texture.desc
+        },
+    };
+    guest.send(&device, query.as_bytes().to_vec());
+    let bytes = guest.event().expect("a SIZE_AND_ALIGN");
+    let answer = RgfxSizeAndAlign::read_from_bytes(&bytes).unwrap();
+    // The fake's size of 64 x 64 texels: 4 bytes a texel, at its 16 KiB alignment.
+    assert_eq!(
+        (answer.status, answer.size, answer.align),
+        (RGFX_STATUS_OK, 0x4000, 0x4000)
+    );
+
+    let first = 1 + 7 * RGFX_RESOURCE_ID_CHUNK;
+    guest.send(&device, resource_id_chunk(3, 7));
+    guest.send(&device, heap_create_of(obj(3, 9), HEAP_PRIVATE));
+    guest.send(&device, heap_create_of(obj(3, 8), HEAP_SHARED));
+    for (n, heap, options) in [(2, obj(3, 9), HEAP_PRIVATE), (3, obj(3, 8), HEAP_SHARED)] {
+        let create = heap_texture_create(obj(3, n), first + n, heap, 0x4000);
+        let mut m = RgfxTextureCreate::read_from_bytes(&create).unwrap();
+        m.desc.pixel_format = FORMAT;
+        m.desc.options = options;
+        guest.send(&device, m.as_bytes().to_vec());
+    }
+    carried_out_of(&device, &mut guest, 3);
+    assert_eq!(
+        device.decoder_object_count(),
+        4,
+        "both heaps and both textures"
+    );
+    let log = platform.call_log();
+    let placed = log.calls_to("newTextureWithDescriptor:offset:");
+    assert_eq!(placed.len(), 2);
+    for call in placed {
+        assert_eq!(call.args[1], Arg::U64(0x4000));
+        let descriptor = call.args[0].as_obj().expect("a descriptor");
+        let formats: Vec<Arg> = (log.calls_on(descriptor).into_iter())
+            .filter(|c| c.sel == "setPixelFormat:")
+            .flat_map(|c| c.args)
+            .collect();
+        assert_eq!(formats, [Arg::U64(u64::from(FORMAT))]);
+    }
+}
+
 /// A `TEXTURE_VIEW` in `pixel_format` of levels `levels` and slices `slices` of texture `parent`,
 /// as view `obj_id` at resource id `resource_id`.
 fn texture_view(
@@ -9013,7 +9210,8 @@ fn render_command_buffer(queue_obj_id: u64, cb_obj_id: u64, pipeline: u64, event
     };
     use reims_vgpu_graphics::ops::{
         RGFX_OP_ENCODER_BEGIN_RENDER, RGFX_OP_ENCODER_END, RGFX_OP_SIGNAL_EVENT,
-        RGFX_PASS_FLAG_RT_SIZE, RgfxOpEvent, RgfxOpHeader, RgfxRenderPassDesc,
+        RGFX_PASS_FLAG_DEFAULT_RASTER_SAMPLE_COUNT, RGFX_PASS_FLAG_RT_SIZE, RgfxOpEvent,
+        RgfxOpHeader, RgfxRenderPassDesc,
     };
     let op = |tag: u16, body: &[u8]| {
         let mut bytes = RgfxOpHeader {
@@ -9040,9 +9238,10 @@ fn render_command_buffer(queue_obj_id: u64, cb_obj_id: u64, pipeline: u64, event
     ops.extend(op(
         RGFX_OP_ENCODER_BEGIN_RENDER,
         RgfxRenderPassDesc {
-            flags: RGFX_PASS_FLAG_RT_SIZE,
+            flags: RGFX_PASS_FLAG_RT_SIZE | RGFX_PASS_FLAG_DEFAULT_RASTER_SAMPLE_COUNT,
             render_target_width: 64,
             render_target_height: 64,
+            default_raster_sample_count: 1,
             ..RgfxRenderPassDesc::default()
         }
         .as_bytes(),
@@ -9194,9 +9393,9 @@ fn what_names_a_refused_create_is_dropped_and_its_command_buffer_completes() {
     };
     use reims_vgpu_graphics::ops::{
         RGFX_OP_ENCODER_BEGIN_BLIT, RGFX_OP_ENCODER_BEGIN_RENDER, RGFX_OP_ENCODER_END,
-        RGFX_OP_SIGNAL_EVENT, RGFX_OP_WAIT_EVENT, RGFX_PASS_FLAG_RT_SIZE,
-        RGFX_RENDER_PASS_COLOR_OFFSET, RgfxOpEvent, RgfxRenderPassColorAttachment,
-        RgfxRenderPassDesc,
+        RGFX_OP_SIGNAL_EVENT, RGFX_OP_WAIT_EVENT, RGFX_PASS_FLAG_DEFAULT_RASTER_SAMPLE_COUNT,
+        RGFX_PASS_FLAG_RT_SIZE, RGFX_RENDER_PASS_COLOR_OFFSET, RgfxOpEvent,
+        RgfxRenderPassColorAttachment, RgfxRenderPassDesc,
     };
     const DRAW: &str = "drawPrimitives:vertexStart:vertexCount:";
     const BIND: &str = "setFragmentTexture:atIndex:";
@@ -9241,9 +9440,10 @@ fn what_names_a_refused_create_is_dropped_and_its_command_buffer_completes() {
         .as_bytes(),
     );
     let sized = RgfxRenderPassDesc {
-        flags: RGFX_PASS_FLAG_RT_SIZE,
+        flags: RGFX_PASS_FLAG_RT_SIZE | RGFX_PASS_FLAG_DEFAULT_RASTER_SAMPLE_COUNT,
         render_target_width: 64,
         render_target_height: 64,
+        default_raster_sample_count: 1,
         ..RgfxRenderPassDesc::default()
     };
     let set_pipeline = RgfxOpSetRenderPipelineState {
@@ -9550,11 +9750,13 @@ fn a_present_waits_for_the_command_buffer_that_wrote_its_surface() {
 /// last after its take: the buffer's queue, context and seqno, when the host first saw it, when
 /// its walk began and its commit returned, when the GPU ran it, as the platform says, whole, when
 /// the platform's completed handler of it entered after its GPU end, and when its completion was
-/// posted. A writer that finished before that one, of the same queue, is not named
+/// posted. A writer that finished before that one, of the same queue, is not named. The device's
+/// display does not refresh during the test ([`headless_unrefreshed`]), so the line names no
+/// refresh between the present's take and its show
 #[test]
 fn a_present_shown_late_logs_its_last_writer_to_finish() {
     let raised = Arc::new(AtomicU32::new(0));
-    let (device, platform) = headless_on(&raised);
+    let (device, platform) = headless_unrefreshed(&raised);
     // The platform's clock 10 ms on, so the times counted back from it lie after its start.
     platform.world().clock.advance(Duration::from_millis(10));
     let (mut guest, mut ring) = surface_and_queue(&device);
@@ -11170,6 +11372,39 @@ fn a_reset_returns_once_the_guest_s_command_buffers_before_it_have_completed() {
     reset_done(&device);
 }
 
+/// Advances the world's clock by `d`; where that passes the deadline of the wait the devices'
+/// settle is in, waits until the settle took it up: it waits again, or `reset` ended.
+fn advance_taken_up<T>(
+    world: &reims_vgpu_vulkan::core::testkit::objects::World,
+    d: Duration,
+    reset: &std::thread::JoinHandle<T>,
+) {
+    use reims_vgpu_vulkan::core::platform::os::Clock as _;
+    let (waits, until) = world.settle_waits();
+    world.clock.advance(d);
+    if until.is_some_and(|until| world.clock.now_mono() >= until) {
+        assert!(
+            eventually(|| world.settle_waits().0 > waits || reset.is_finished()),
+            "the reset's settle did not take up the clock"
+        );
+    }
+}
+
+/// Completes the command buffer `cb`, then waits until the devices' settle took that up: it
+/// waits again, or `reset` ended.
+fn complete_taken_up<T>(
+    world: &reims_vgpu_vulkan::core::testkit::objects::World,
+    cb: ObjId,
+    reset: &std::thread::JoinHandle<T>,
+) {
+    let (waits, _) = world.settle_waits();
+    assert!(world.complete(cb, CommandBufferStatus::COMPLETED, None, CompleteOn::Caller));
+    assert!(
+        eventually(|| world.settle_waits().0 > waits || reset.is_finished()),
+        "the reset's settle did not take up the completion"
+    );
+}
+
 /// A reset whose GPU work from before it has not completed [`RESET_SETTLE_BOUND`] on ends the
 /// process there, at the device's reset: the GPU is one no driver recovered, since the drivers
 /// end hung work well within the bound as a lost device, whose command buffers the platform then
@@ -11197,10 +11432,7 @@ fn a_reset_whose_gpu_work_runs_past_the_bound_ends_the_process() {
         eventually(|| world.settles_asked() == 1),
         "the reset did not wait for the GPU"
     );
-    world
-        .clock
-        .advance(RESET_SETTLE_BOUND - Duration::from_millis(1));
-    std::thread::sleep(Duration::from_millis(100));
+    advance_taken_up(world, RESET_SETTLE_BOUND - Duration::from_millis(1), &reset);
     assert!(!reset.is_finished(), "the reset ended before the bound");
     world.clock.advance(Duration::from_millis(1));
     assert_eq!(
@@ -11212,6 +11444,104 @@ fn a_reset_whose_gpu_work_runs_past_the_bound_ends_the_process() {
         })
     );
     world.complete_all(CompleteOn::Caller);
+}
+
+/// The tests' VideoToolbox sessions as the reset's settle reads them (`GraphicsControl`'s
+/// `sessions_left`): one whose message in hand ends once `ended` is set, each read waiting the
+/// time it is given, as `paravirt::Host::sessions_left` does. The reads it took are counted.
+fn session_in_hand(
+    device: &GraphicsDevice<FakePlatform>,
+) -> (Arc<std::sync::atomic::AtomicBool>, Arc<AtomicU32>) {
+    let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reads = Arc::new(AtomicU32::new(0));
+    let (says, counts) = (Arc::clone(&ended), Arc::clone(&reads));
+    let left: SessionsLeft = Arc::new(move |within: Duration| {
+        counts.fetch_add(1, Ordering::SeqCst);
+        if says.load(Ordering::SeqCst) {
+            return 0;
+        }
+        std::thread::sleep(within);
+        usize::from(!says.load(Ordering::SeqCst))
+    });
+    *device.control.sessions_left.lock() = Some(left);
+    (ended, reads)
+}
+
+/// A reset returns only once the VideoToolbox sessions it ended have ended their messages in
+/// hand (`paravirt::Host::sessions_left`): such a message may be a decode writing a surface the
+/// guest lent, whose pages may be the rebooted guest's once the reset returns
+#[test]
+fn a_reset_returns_once_the_videotoolbox_sessions_messages_in_hand_have_ended() {
+    use reims_vgpu_vulkan::core::testkit::capture::catch_death;
+
+    let raised = Arc::new(AtomicU32::new(0));
+    let (device, _platform) = headless_on(&raised);
+    let (ended, reads) = session_in_hand(&device);
+    let device = Arc::new(device);
+    let resetter = Arc::clone(&device);
+    let reset = std::thread::Builder::new()
+        .name("host".into())
+        .spawn(move || catch_death(|| resetter.reset()))
+        .unwrap();
+    // A second read: the first answered a session left, and the reset went on waiting.
+    assert!(
+        eventually(|| reads.load(Ordering::SeqCst) >= 2 || reset.is_finished()),
+        "the reset did not wait for the sessions"
+    );
+    assert!(
+        !reset.is_finished(),
+        "the reset ended with a session's message in hand"
+    );
+    ended.store(true, Ordering::SeqCst);
+    assert_eq!(reset.join().unwrap(), Ok(()));
+    reset_done(&device);
+}
+
+/// A reset whose VideoToolbox session has not ended its message in hand [`RESET_SETTLE_BOUND`] on
+/// ends the process there, at the device's reset, as one whose GPU work runs past it does: the
+/// write that message may still make, a hardware decoder's or the GPU's copy into a surface the
+/// guest lent, is not taken back once begun, and the rebooted guest may use those pages. Before
+/// the bound it waits
+#[test]
+fn a_reset_whose_videotoolbox_session_outlives_the_bound_ends_the_process() {
+    use reims_vgpu_vulkan::core::raise::death::{DeathKind, DeathSite};
+    use reims_vgpu_vulkan::core::testkit::capture::catch_death;
+
+    let raised = Arc::new(AtomicU32::new(0));
+    let (device, platform) = headless_on(&raised);
+    let world = platform.world();
+    let (ended, reads) = session_in_hand(&device);
+    let device = Arc::new(device);
+    let resetter = Arc::clone(&device);
+    let reset = std::thread::Builder::new()
+        .name("host".into())
+        .spawn(move || catch_death(|| resetter.reset()))
+        .unwrap();
+    assert!(
+        eventually(|| reads.load(Ordering::SeqCst) > 0),
+        "the reset did not wait for the sessions"
+    );
+    world
+        .clock
+        .advance(RESET_SETTLE_BOUND - Duration::from_millis(1));
+    // Two reads begun since: the second follows the first's answer read against the time left
+    // after the advance, and the reset went on waiting.
+    let read = reads.load(Ordering::SeqCst);
+    assert!(
+        eventually(|| reads.load(Ordering::SeqCst) >= read + 2 || reset.is_finished()),
+        "the reset did not read the sessions again"
+    );
+    assert!(!reset.is_finished(), "the reset ended before the bound");
+    world.clock.advance(Duration::from_millis(1));
+    assert_eq!(
+        reset.join().unwrap(),
+        Err(DeathSite {
+            kind: DeathKind::Abort,
+            file: "the device's reset",
+            line: 0
+        })
+    );
+    ended.store(true, Ordering::SeqCst);
 }
 
 /// What [`resetting_with_buffers_on_the_gpu`] leaves: the device, its platform, the guest's
@@ -11272,14 +11602,13 @@ fn a_reset_waits_on_while_its_gpu_work_completes() {
     let said = || device.control.reset_said.lock().clone();
     assert!(said().is_empty(), "the reset said it waits before it did");
     for (i, &cb) in cbs.iter().enumerate() {
-        world.clock.advance(step);
-        std::thread::sleep(Duration::from_millis(100));
+        advance_taken_up(world, step, &reset);
         assert!(
             !reset.is_finished(),
             "the reset ended {} s on, with its GPU work completing",
             step.as_secs() * (i as u64 + 1)
         );
-        assert!(world.complete(cb, CommandBufferStatus::COMPLETED, None, CompleteOn::Caller));
+        complete_taken_up(world, cb, &reset);
     }
     assert_eq!(reset.join().unwrap(), Ok(()));
     let said = said();
@@ -11309,11 +11638,9 @@ fn a_reset_whose_gpu_work_completes_past_the_most_ends_the_process() {
     } = resetting_with_buffers_on_the_gpu(steps + 1);
     let world = platform.world();
     for &cb in &cbs[..steps as usize - 1] {
-        world.clock.advance(step);
-        std::thread::sleep(Duration::from_millis(20));
-        assert!(world.complete(cb, CommandBufferStatus::COMPLETED, None, CompleteOn::Caller));
+        advance_taken_up(world, step, &reset);
+        complete_taken_up(world, cb, &reset);
     }
-    std::thread::sleep(Duration::from_millis(100));
     assert!(
         !reset.is_finished(),
         "the reset ended before the most it waits, with its GPU work completing"
@@ -11566,6 +11893,7 @@ fn icb_through_the_rings(slots: bool) {
     use reims_vgpu_graphics::ops::{
         RGFX_OP_ENCODER_BEGIN_COMPUTE, RGFX_OP_ENCODER_END, RgfxComputePassDesc, RgfxOpHeader,
     };
+    use reims_vgpu_vulkan::core::testkit::Step;
     let raised = Arc::new(AtomicU32::new(0));
     let (device, platform) = headless_on(&raised);
     assert_ne!(
@@ -11626,6 +11954,17 @@ fn icb_through_the_rings(slots: bool) {
         .to_vec(),
     );
     let icb = obj(context, 50);
+    // A buffer of dispatches, which the Vulkan platform refuses: made as the script answers, so
+    // the rings' handling of what follows stays covered.
+    platform.script().push(
+        "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:",
+        Step::value(()),
+    );
+    // The CPU's takes of its commands, which the Vulkan platform answers nil: carried out as the
+    // script answers.
+    platform
+        .script()
+        .always("indirectComputeCommandAtIndex:", Step::value(()));
     guest.send(
         &device,
         RgfxIcbCreate {
@@ -11825,7 +12164,8 @@ fn icb_device(raised: &Arc<AtomicU32>) -> (GraphicsDevice<FakePlatform>, Arc<Fak
     (device, platform)
 }
 
-/// An `ICB_CREATE` of 4 dispatches, one kernel buffer bound, as indirect command buffer `obj_id`.
+/// An `ICB_CREATE` of 4 indexed draws, each inheriting its pipeline state and binding one vertex
+/// buffer, a buffer the Vulkan platform makes, as indirect command buffer `obj_id`.
 fn icb_create(obj_id: u64) -> Vec<u8> {
     RgfxIcbCreate {
         header: RgfxMsgHeader {
@@ -11835,8 +12175,9 @@ fn icb_create(obj_id: u64) -> Vec<u8> {
         },
         obj_id,
         max_command_count: 4,
-        command_types: 0x20,
-        max_kernel_buffer_bind_count: 1,
+        command_types: 2, // MTLIndirectCommandTypeDrawIndexed
+        flags: RGFX_ICB_INHERIT_PIPELINE_STATE,
+        max_vertex_buffer_bind_count: 1,
         ..RgfxIcbCreate::default()
     }
     .as_bytes()
@@ -12009,6 +12350,38 @@ fn surface_device_importing(
     reims_vgpu_vulkan::core::testkit::GuestRam,
     u64,
 ) {
+    surface_device_extended(pages, features, imports, 0)
+}
+
+/// [`surface_device_importing`], its driver having taken `ext` of the feature bits 64 to 95
+/// (`DRIVER_FEATURES_EXT`) too.
+fn surface_device_extended(
+    pages: u64,
+    features: u64,
+    imports: Option<crate::platform::ViewImports<FakePlatform>>,
+    ext: u32,
+) -> (
+    GraphicsDevice<FakePlatform>,
+    Arc<FakePlatform>,
+    reims_vgpu_vulkan::core::testkit::GuestRam,
+    u64,
+) {
+    surface_device_taking_ext(pages, features, imports, |_| ext)
+}
+
+/// [`surface_device_importing`], its driver writing `take` of the feature bits 64 to 95 that
+/// `FEATURES_EXT` offers into `DRIVER_FEATURES_EXT` too, as the kexts do.
+fn surface_device_taking_ext(
+    pages: u64,
+    features: u64,
+    imports: Option<crate::platform::ViewImports<FakePlatform>>,
+    take: impl FnOnce(u32) -> u32,
+) -> (
+    GraphicsDevice<FakePlatform>,
+    Arc<FakePlatform>,
+    reims_vgpu_vulkan::core::testkit::GuestRam,
+    u64,
+) {
     let platform = Arc::new(FakePlatform::new());
     if let Some(imports) = imports {
         crate::platform::fake_view_imports(&platform, imports);
@@ -12039,6 +12412,8 @@ fn surface_device_importing(
     let device = GraphicsDevice::with_platform(Arc::clone(&platform), config).unwrap();
     device.mmio_write(RGFX_REG_DRIVER_FEATURES_HI.into(), (features >> 32) as u32);
     device.mmio_write(RGFX_REG_DRIVER_FEATURES_LO.into(), features as u32);
+    let offered = device.mmio_read(RGFX_REG_FEATURES_EXT.into());
+    device.mmio_write(RGFX_REG_DRIVER_FEATURES_EXT.into(), take(offered));
     device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
     (device, platform, ram, page)
 }
@@ -12232,6 +12607,146 @@ fn buffer_over_pages(obj_id: u64, length: u64) -> Vec<u8> {
     .to_vec()
 }
 
+/// Where the driver took `SURFACE_HOLD`, which a host whose GPU shares the CPU's memory offers, a
+/// `TEXTURE_FROM_BUFFER` or `LINEAR_TEXTURE_FROM_BUFFER` over a buffer a `BUFFER_OVER_PAGES`
+/// made is answered by a `COMPLETE` of `OK` once carried out, counted with its time, as the
+/// guest's create waits for it ("Answered creates over pages"); one over any other buffer is not
+/// answered, nor is any where the driver did not take the hold
+#[test]
+fn a_texture_over_a_pages_buffer_is_answered_where_the_driver_took_the_hold() {
+    for hold in [true, false] {
+        let ext = if hold {
+            RGFX_FEATURE_EXT_SURFACE_HOLD
+        } else {
+            0
+        };
+        let (offered, taken) = creates_over_pages_after_take(|_| ext, hold);
+        assert_ne!(offered & RGFX_FEATURE_EXT_SURFACE_HOLD, 0, "offered");
+        assert_eq!(taken, ext, "taken");
+    }
+}
+
+/// A stale install's pair (a): a kext from before the hold word left the block's header, which
+/// takes `FEATURES_EXT` bit 1 where it is offered, on this host, which offers the hold at bit 2
+/// alone. Such a kext takes nothing of this host's offer, and a write of bit 1 takes nothing
+/// either: the kext reads back no bit 1, so it waits on no hold word and its own word answers no
+/// create (it takes the hold, and the answered creates with it, only where it reads bit 1 back);
+/// and the host takes no hold, so it makes no image in place by a copy over a cached surface's
+/// pages and answers no create over pages. Both halves are off, as before the hold existed, never
+/// one alone
+#[test]
+fn an_older_kext_on_this_host_takes_no_hold_and_gets_no_answered_create() {
+    const OLDER_HOLD: u32 = 1 << 1;
+    // The older kext's take, bit 1 of what is offered; and bit 1 written whatever is offered,
+    // with the names, the one other bit that kext knows.
+    let takes: [fn(u32) -> u32; 2] = [
+        |offered| offered & OLDER_HOLD,
+        |_| OLDER_HOLD | RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES,
+    ];
+    for take in takes {
+        let (offered, taken) = creates_over_pages_after_take(take, false);
+        assert_eq!(
+            offered & (OLDER_HOLD | RGFX_FEATURE_EXT_SURFACE_HOLD),
+            RGFX_FEATURE_EXT_SURFACE_HOLD,
+            "this host offers the hold at bit 2 alone"
+        );
+        assert_eq!(
+            taken & OLDER_HOLD,
+            0,
+            "(a) the older kext reads back no bit 1: it takes no hold and answers no create"
+        );
+        assert_eq!(taken, 0, "(a) nothing taken");
+    }
+}
+
+/// Starts a device whose driver writes `take` of what `FEATURES_EXT` offers into
+/// `DRIVER_FEATURES_EXT`, as the kexts do, checks that the host took the hold where `hold` says,
+/// then makes a `TEXTURE_FROM_BUFFER` and a `LINEAR_TEXTURE_FROM_BUFFER` over a buffer a
+/// `BUFFER_OVER_PAGES` made and a `TEXTURE_FROM_BUFFER` over a buffer of the device's own, and
+/// checks that the host answered the first two, each `OK` and counted, where it took the hold, and
+/// nothing else: `FEATURES_EXT`, and `DRIVER_FEATURES_EXT` as the driver reads it back.
+fn creates_over_pages_after_take(take: impl FnOnce(u32) -> u32, hold: bool) -> (u32, u32) {
+    use crate::graphics::decode::CREATES_ANSWERED;
+    let counted = |code: &str| {
+        (reims_vgpu_vulkan::answer::counted_kinds().into_iter())
+            .find(|&(c, _)| c == code)
+            .map_or(0, |(_, n)| n)
+    };
+    let (device, _platform, _ram, page) = surface_device_taking_ext(8, 0, None, take);
+    let offered = device.mmio_read(RGFX_REG_FEATURES_EXT.into());
+    let taken = device.mmio_read(RGFX_REG_DRIVER_FEATURES_EXT.into());
+    assert_eq!(
+        device.control.decoder().surface_hold_taken(),
+        hold,
+        "the host took the hold (or none) as the driver started"
+    );
+    let mut guest = Guest::new(&device);
+    guest.send(&device, block_grant(1, SURFACE_BLOCK, SURFACE_BLOCK_SIZE));
+    guest.send(&device, resource_id_chunk(1, 0));
+    let mut pages = surface_pages(&device, page, &[(5, 2), (1, 1)]);
+    pages.extend_from_slice(
+        RgfxSurfacePagesCache {
+            flags: RGFX_SURFACE_PAGES_PRIVATE,
+            reserved_04: 0,
+        }
+        .as_bytes(),
+    );
+    guest.send(&device, pages);
+    let pages_seqno = guest.seqno;
+    let answer = complete_of(&guest.event().expect("the SURFACE_PAGES' answer"));
+    assert_eq!(answer, (pages_seqno, RGFX_STATUS_OK));
+    device.control.decoder().surface_worker().flush();
+    guest.send(&device, buffer_over_pages(obj(1, 11), 3 * page));
+    let was = counted(CREATES_ANSWERED);
+
+    let (create, _) = RgfxTextureCreate::read_from_prefix(&texture_create(0, 0)).unwrap();
+    let desc = RgfxTextureDescriptor {
+        width: 16,
+        height: 16,
+        ..create.desc
+    };
+    let mut over =
+        RgfxTextureFromBuffer::read_from_bytes(&texture_from_buffer(obj(1, 12), 1, obj(1, 11)))
+            .unwrap();
+    over.desc = desc;
+    guest.send(&device, over.as_bytes().to_vec());
+    let made = guest.seqno;
+    let linear = RgfxLinearTextureFromBuffer {
+        header: RgfxMsgHeader {
+            r#type: RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER,
+            size: 0,
+            seqno: 0,
+        },
+        obj_id: obj(1, 13),
+        resource_id: 2,
+        buffer_obj_id: obj(1, 11),
+        offset: 0,
+        bytes_per_row: 256,
+        bytes_per_image: 0x1000,
+        desc,
+    };
+    guest.send(&device, linear.as_bytes().to_vec());
+    let linear_made = guest.seqno;
+    if hold {
+        for seqno in [made, linear_made] {
+            let answer = complete_of(&guest.event().expect("the create's answer"));
+            assert_eq!(answer, (seqno, RGFX_STATUS_OK));
+        }
+        assert_eq!(counted(CREATES_ANSWERED) - was, 2);
+    }
+    // A buffer of the device's own, and a texture over it: no answer.
+    guest.send(&device, buffer_create(obj(1, 14)));
+    let mut plain =
+        RgfxTextureFromBuffer::read_from_bytes(&texture_from_buffer(obj(1, 15), 3, obj(1, 14)))
+            .unwrap();
+    plain.desc = desc;
+    guest.send(&device, plain.as_bytes().to_vec());
+    assert!(guest.quiet_for(50), "nothing more answered (hold {hold})");
+    assert!(objects_become(&device, 5), "every object made");
+    assert_eq!(counted(CREATES_ANSWERED) - was, if hold { 2 } else { 0 });
+    (offered, taken)
+}
+
 /// Two `BUFFER_OVER_PAGES` over one pages block, as the guest sends for two no-copy buffers over
 /// the same bytes (Apple's OpenCL makes one over its staging pages at each write), lie in
 /// its one view: the view and its import are made once, and a buffer over the view for each. The
@@ -12383,7 +12898,7 @@ fn a_pages_block_is_answered_before_its_view_s_import_where_the_guest_took_impor
         while *shut {
             opened.wait(&mut shut);
         }
-        Some((IMPORTS, then))
+        Some((IMPORTS, then, crate::platform::fake_known_switch()))
     });
     let features = RGFX_FEATURE_IMPORT_ADDRESSES | later | pages_16k_here();
     let (device, _platform, _ram, page) = surface_device_importing(8, features, Some(imports));
@@ -12498,7 +13013,11 @@ impl HeldImports {
                 while *shut {
                     opened.wait(&mut shut);
                 }
-                Some((IMPORTS + (n << 24), then))
+                Some((
+                    IMPORTS + (n << 24),
+                    then,
+                    crate::platform::fake_known_switch(),
+                ))
             });
         (HeldImports { gate, begun }, imports)
     }
@@ -12938,6 +13457,194 @@ fn a_buffer_of_a_context_making_a_pages_buffer_is_not_answered_at_its_doorbell()
     assert_eq!((done.cb_obj_id, done.status), (100, RGFX_CB_OK));
 }
 
+/// The submission ring of [`block_buffer_on_a_queue`]'s queue.
+const PAGES_QUEUE_SUBMIT: u64 = RGFX_CONTEXT_ALLOCATIONS_OFFSET;
+
+/// [`surface_device`] with context 1's queue 1, its completion ring armed and its service thread
+/// asleep, its plain buffer `obj(1, 12)`, and its block at [`SURFACE_BLOCK`] over guest pages 5, 6
+/// and 1 with buffer `obj(1, 11)` over the block's first three pages: a pages block
+/// (`RGFX_SURFACE_PAGES_PRIVATE`) and a `BUFFER_OVER_PAGES` where `pages`, else an IOSurface's
+/// block and a `BUFFER_OVER_SURFACE_PAGES`. The device, its platform, the guest's RAM, the page
+/// size, ring 0's guest and the queue's ring.
+fn block_buffer_on_a_queue(
+    pages: bool,
+) -> (
+    GraphicsDevice<FakePlatform>,
+    Arc<FakePlatform>,
+    reims_vgpu_vulkan::core::testkit::GuestRam,
+    u64,
+    Guest,
+    QueueRing,
+) {
+    const COMPLETE_OFF: u64 = RGFX_CONTEXT_ALLOCATIONS_OFFSET + 0x2_0000;
+    const RING_DATA: u32 = 0x1_0000;
+    let (device, platform, ram, page) = surface_device(8);
+    let mut guest = Guest::new(&device);
+    let rings = (PAGES_QUEUE_SUBMIT, COMPLETE_OFF);
+    assert_eq!(
+        create_queue(&device, &mut guest, 1, 1, rings, RING_DATA, 1),
+        RGFX_STATUS_OK
+    );
+    let ring = QueueRing::new(&device, rings.0, rings.1, u64::from(RING_DATA));
+    wait_idle(&device, PAGES_QUEUE_SUBMIT);
+    ring.arm();
+    guest.send(&device, block_grant(1, SURFACE_BLOCK, SURFACE_BLOCK_SIZE));
+    let mut message = surface_pages(&device, page, &[(5, 2), (1, 1)]);
+    if pages {
+        message.extend_from_slice(
+            RgfxSurfacePagesCache {
+                flags: RGFX_SURFACE_PAGES_PRIVATE,
+                reserved_04: 0,
+            }
+            .as_bytes(),
+        );
+    }
+    guest.send(&device, message);
+    let pages_seqno = guest.seqno;
+    let answer = complete_of(&guest.event().expect("the SURFACE_PAGES' answer"));
+    assert_eq!(answer, (pages_seqno, RGFX_STATUS_OK));
+    let over = match pages {
+        true => buffer_over_pages(obj(1, 11), 3 * page),
+        false => buffer_over_surface_pages(obj(1, 11), 3 * page),
+    };
+    guest.send(&device, over);
+    guest.send(&device, buffer_create(obj(1, 12)));
+    carried_out_of(&device, &mut guest, 1);
+    (device, platform, ram, page, guest, ring)
+}
+
+/// Command buffer 100 on context 1's queue 1, at seqno 1 of its ring: a blit pass that fills the
+/// plain buffer of [`block_buffer_on_a_queue`].
+fn filling_buffer() -> Vec<u8> {
+    use reims_vgpu_graphics::ops::blit::{RGFX_OP_BLIT_FILL_BUFFER, RgfxBlitOpFillBuffer};
+    use reims_vgpu_graphics::ops::{RGFX_OP_ENCODER_BEGIN_BLIT, RGFX_OP_ENCODER_END};
+    let fill = RgfxBlitOpFillBuffer {
+        buffer_obj_id: obj(1, 12),
+        range_location: 0,
+        range_length: 0x100,
+        value: 7,
+        ..RgfxBlitOpFillBuffer::default()
+    };
+    let ops = [
+        op_of(RGFX_OP_ENCODER_BEGIN_BLIT, &[]),
+        op_of(RGFX_OP_BLIT_FILL_BUFFER, fill.as_bytes()),
+        op_of(RGFX_OP_ENCODER_END, &[]),
+    ];
+    let ops: Vec<(u16, &[u8])> = ops.iter().map(|(tag, body)| (*tag, &body[..])).collect();
+    at_seqno(command_buffer_of(obj(1, 1), 100, &ops), 1)
+}
+
+/// A block's `BLOCK_RELEASE` is answered only after the command buffers its context's queues
+/// published before it, a pages block's and an IOSurface's alike. A buffer is published on the
+/// queue's ring, its doorbell not yet rung, as ring 0 carries out the destroy of the buffer over
+/// the block and then the block's release: the table keeps the destroyed buffer for the buffer
+/// published before it (its work may reach the block's pages through the destroyed object, a
+/// pages block's buffer by its GPU address, a texture over a surface's shape in place over its
+/// pages by its resource index, which the fill here stands for), and the release's refusal does
+/// not see it, so the release is answered OK; the kext unwires the block's pages at that answer.
+/// So the answer comes after the buffer's work: its fill encoded and committed, then its
+/// completion, then the answer
+#[test]
+fn a_block_s_release_is_answered_after_a_buffer_published_before_it() {
+    for pages in [true, false] {
+        a_release_is_answered_after_a_buffer_published_before_it(pages);
+    }
+}
+
+/// [`a_block_s_release_is_answered_after_a_buffer_published_before_it`] for a pages block where
+/// `pages`, else for an IOSurface's block.
+fn a_release_is_answered_after_a_buffer_published_before_it(pages: bool) {
+    const FILL: &str = "fillBuffer:range:value:";
+    let (device, platform, _ram, _page, mut guest, mut ring) = block_buffer_on_a_queue(pages);
+    let committed_before = platform.world().committed().len();
+    ring.publish(filling_buffer());
+    guest.send(&device, object_destroy(obj(1, 11)));
+    guest.send(&device, block_release(1, SURFACE_BLOCK, SURFACE_BLOCK_SIZE));
+    let release_seqno = guest.seqno;
+    let (mut order, mut answers) = (Vec::new(), Vec::new());
+    // Ring 0 is done with the release long before the buffer is begun.
+    for _ in 0..100 {
+        note_answer(&mut guest, &mut answers, &mut order);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    device.mmio_write(RGFX_REG_DOORBELL.into(), PAGES_QUEUE_SUBMIT as u32);
+    let committed = eventually(|| platform.world().committed().len() == committed_before + 1);
+    assert!(committed, "the buffer was never committed");
+    assert_eq!(platform.call_log().count(FILL), 1, "its fill");
+    note_answer(&mut guest, &mut answers, &mut order);
+    order.push("fill");
+    note_answer(&mut guest, &mut answers, &mut order);
+    assert!(
+        complete_until_event(&platform, &mut ring),
+        "the buffer never completed"
+    );
+    let done = RgfxCbComplete::read_from_bytes(&ring.event().expect("a CB_COMPLETE")).unwrap();
+    assert_eq!((done.cb_obj_id, done.status), (100, RGFX_CB_OK));
+    order.push("complete");
+    if answers.is_empty() {
+        let event = guest.event().expect("the BLOCK_RELEASE's answer");
+        answers.push(complete_of(&event));
+        order.push("answer");
+    }
+    assert_eq!(answers, [(release_seqno, RGFX_STATUS_OK)], "pages: {pages}");
+    assert_eq!(
+        order,
+        ["fill", "complete", "answer"],
+        "the release's answer and the work of the buffer published before it, pages: {pages}"
+    );
+    assert!(guest.event_now().is_none(), "nothing else answered");
+}
+
+/// Notes the event ring 0's guest has now, where it has one: a `COMPLETE` into `answers`, and an
+/// answer into `order`.
+fn note_answer(guest: &mut Guest, answers: &mut Vec<(u64, u32)>, order: &mut Vec<&str>) {
+    if let Some(event) = guest.event_now() {
+        answers.push(complete_of(&event));
+        order.push("answer");
+    }
+}
+
+/// A block's `BLOCK_RELEASE` that waits for a command buffer its context's queue published before
+/// it, never begun, is answered once the queue is gone, by its destroy or by its context's close,
+/// as a process's death ends its queues: none of the buffer runs after that. The buffer is never
+/// committed. So for a pages block and for an IOSurface's
+#[test]
+fn a_block_s_release_is_answered_once_the_queue_of_a_buffer_it_waits_for_is_gone() {
+    for (close, pages) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (device, platform, _ram, _page, mut guest, mut ring) = block_buffer_on_a_queue(pages);
+        let committed_before = platform.world().committed().len();
+        ring.publish(filling_buffer());
+        guest.send(&device, object_destroy(obj(1, 11)));
+        guest.send(&device, block_release(1, SURFACE_BLOCK, SURFACE_BLOCK_SIZE));
+        let release_seqno = guest.seqno;
+        assert!(guest.quiet_for(50), "answered with the buffer waited for");
+        let gone = if close {
+            context_close(1)
+        } else {
+            object_destroy(obj(1, 1))
+        };
+        guest.send(&device, gone);
+        let gone_seqno = guest.seqno;
+        let mut answers = Vec::new();
+        let wanted = if close { 2 } else { 1 };
+        while answers.len() < wanted {
+            let event = guest.event().expect("the BLOCK_RELEASE's answer");
+            answers.push(complete_of(&event));
+        }
+        answers.sort_unstable();
+        let mut expected = vec![(release_seqno, RGFX_STATUS_OK)];
+        if close {
+            expected.push((gone_seqno, RGFX_STATUS_OK));
+        }
+        assert_eq!(answers, expected, "close: {close}, pages: {pages}");
+        assert_eq!(
+            platform.world().committed().len(),
+            committed_before,
+            "the buffer ran"
+        );
+    }
+}
+
 /// A `SURFACE_PAGES` of context `context`'s block at `block` (of [`SURFACE_BLOCK_SIZE`] bytes) of
 /// `runs`, given as (page, pages) of guest RAM, written into the block's second half here.
 fn surface_pages_of(
@@ -13302,85 +14009,12 @@ fn set_scanout(width: u32, height: u32, stride: u32) -> Vec<u8> {
     .to_vec()
 }
 
-/// rt's read-back of a texture (`getBytes:`, the testkit's `ApiPlatform::read_pixels`).
-const GET_BYTES: &str = "getBytes:bytesPerRow:fromRegion:mipmapLevel:";
-
-/// A read of the display waits for the GPU once: its target is a texture over a Shared buffer of
-/// its own (`newBufferWithLength:options:` with options 0, then
-/// `newTextureWithDescriptor:offset:bytesPerRow:` over it at offset 0), its rows at the device's
-/// linear alignment for BGRA8, both made at the first read and kept; the read commits its draw,
-/// waits for it, and copies the pixels out of the buffer, with no read-back of the texture after
-/// the wait (`getBytes:`, which on the Vulkan platform waits behind the queue a second time) and
-/// nothing else asked of the platform
-#[test]
-fn a_read_of_the_display_waits_once_and_copies_its_buffer_out() {
-    let raised = Arc::new(AtomicU32::new(0));
-    let (device, platform) = headless_on(&raised);
-    platform.world().set_auto_complete(Some(CompleteOn::Thread));
-    let log = platform.call_log();
-    let (mut guest, _ring) = surface_and_queue(&device);
-    assert_eq!(
-        answered(&device, &mut guest, set_scanout(1920, 1080, 1920 * 4)),
-        RGFX_STATUS_OK
-    );
-    let mut dst = vec![7u8; 1920 * 1080 * 4];
-    for read in 0..2 {
-        dst.fill(7);
-        let mark = log.mark();
-        assert_eq!(device.read_display(&mut dst), ((1920, 1080), Ok(())));
-        assert!(
-            dst.iter().all(|b| *b == 0),
-            "read {read}: the buffer was not copied out"
-        );
-        let calls = log.since(mark);
-        let count = |sel: &str| calls.iter().filter(|c| c.sel == sel).count();
-        let made: Vec<_> = (calls.iter())
-            .filter(|c| c.sel == "newBufferWithLength:options:")
-            .map(|c| c.args.clone())
-            .collect();
-        let over: Vec<_> = (calls.iter())
-            .filter(|c| c.sel == TEXTURE_OVER_BUFFER)
-            .map(|c| c.args[1..].to_vec())
-            .collect();
-        if read == 0 {
-            // The fake device's linear alignment for BGRA8 is 16, which 1920 * 4 meets.
-            assert_eq!(made, [vec![Arg::U64(1920 * 4 * 1080), Arg::U64(0)]]);
-            assert_eq!(over, [vec![Arg::U64(0), Arg::U64(1920 * 4)]]);
-        } else {
-            assert!(
-                made.is_empty() && over.is_empty(),
-                "the target was not kept"
-            );
-        }
-        assert_eq!(count("newTextureWithDescriptor:"), 0, "read {read}");
-        assert_eq!(count("commit"), 1, "read {read}");
-        assert_eq!(count("waitUntilCompleted"), 1, "read {read}");
-        assert_eq!(
-            count(GET_BYTES),
-            0,
-            "read {read}: a read-back after the wait"
-        );
-        let waited = calls
-            .iter()
-            .position(|c| c.sel == "waitUntilCompleted")
-            .unwrap();
-        let after: Vec<_> = calls[waited + 1..].iter().map(|c| c.sel).collect();
-        assert!(
-            after
-                .iter()
-                .all(|s| !s.starts_with("get") && *s != "commit"),
-            "read {read}: asked the platform after the wait: {after:?}"
-        );
-    }
-    assert!(quiet(&guest), "a read told the guest something");
-}
-
 /// The host's read of the display (`read_display`) has the display's mode, 1920 × 1080 without
 /// a window: a buffer short of it is refused with nothing written, and the size is given all the
 /// same. With no scanout the display shows black, and the read draws nothing. With one of the
-/// mode's size, the read blits it into its texture of the mode's size, over a buffer of its own,
-/// both kept from the read before, as the window draws it, waits for that draw and copies the
-/// buffer's bytes out (the testkit's are zero). A smaller scanout, a smaller mode's, is sampled over the whole texture through
+/// mode's size, the read blits it into its texture of the mode's size, kept from the read before,
+/// as the window draws it, waits for that draw and reads the texture back (the testkit's pixels
+/// read as zero). A smaller scanout, a smaller mode's, is sampled over the whole texture through
 /// a texture over its pixels, as the window draws it, and never blitted. A presented surface is
 /// drawn into the read's texture in place of the scanout: this one, smaller than the mode, sampled
 /// over it through the display's view of it, never copied. The guest is told nothing of any read
@@ -13418,14 +14052,13 @@ fn a_read_of_the_display_draws_what_it_shows() {
     );
     let sels = log.sels_since(mark);
     assert!(!sels.contains(&"commit"), "a read of nothing drew");
-    let made = |sel: &str| sels.iter().filter(|s| **s == sel).count();
-    assert_eq!(made("newBufferWithLength:options:"), 1, "the read's buffer");
     assert_eq!(
-        made(TEXTURE_OVER_BUFFER),
+        sels.iter()
+            .filter(|s| **s == "newTextureWithDescriptor:")
+            .count(),
         1,
-        "the read's texture, over its buffer"
+        "the read's texture"
     );
-    assert_eq!(made("newTextureWithDescriptor:"), 0, "a texture of its own");
 
     let (mut guest, _ring) = surface_and_queue(&device);
     assert_eq!(
@@ -14621,6 +15254,70 @@ fn vt_messages_are_offered_where_a_decoder_is_listed() {
     assert_eq!(vt_features(&listed), RGFX_FEATURE_VT_MESSAGES);
 }
 
+/// The host counts the lends of the guest's surfaces it holds as the `VT_MESSAGE`s lend them and
+/// as its sent `rels` give them back: with the kext's 64 lent, it holds 64; one given back, 63,
+/// and the lend the kext then makes again in its room brings it back to 64, the most at once still
+/// 64; every one given back, it holds none, and each is counted given back once. A message that
+/// is no `rels`, or a box whose size is not its length, gives none back
+#[test]
+fn the_host_counts_the_lends_it_holds_and_gives_back() {
+    use crate::platform::counted;
+    use reims_vgpu_vulkan::answer::live_now;
+    let held = live_now(VT_LENDS);
+    let back = counted(VT_LENDS_GIVEN_BACK);
+
+    count_lent(64);
+    assert_eq!(live_now(VT_LENDS), held + 64);
+    let most = counted(VT_LENDS.live_most);
+    assert!(most >= held + 64, "{most}");
+    count_given_back(&paravirt::surface_release(&[1]));
+    assert_eq!(live_now(VT_LENDS), held + 63);
+    count_lent(1);
+    assert_eq!(
+        live_now(VT_LENDS),
+        held + 64,
+        "the room given back, lent again"
+    );
+    assert_eq!(counted(VT_LENDS.live_most), most);
+
+    let mut cut = paravirt::surface_release(&[2, 3]);
+    cut.truncate(16);
+    count_given_back(&cut);
+    count_given_back(b"\0\0\0\x10vtpvdfrm\0\0\0\0");
+    assert_eq!(live_now(VT_LENDS), held + 64);
+
+    let rest: Vec<u64> = (2..=65).collect();
+    count_given_back(&paravirt::surface_release(&rest));
+    assert_eq!(live_now(VT_LENDS), held);
+    assert_eq!(counted(VT_LENDS_GIVEN_BACK), back + 65);
+}
+
+/// A lent surface the host drops without letting go of it, so that no `rels` names it, is counted
+/// as a lend dropped held, the leak of the kext's lends a counts line shows whatever sessions are
+/// open; one the host let go of is not, its `rels` sent or not
+#[test]
+fn a_lend_dropped_without_its_let_go_is_counted() {
+    use crate::platform::counted;
+    use paravirt::LentSurface as _;
+    fn surface(lend: u64) -> GuestSurface {
+        GuestSurface::new(VtSurface {
+            surface: RgfxVtSurface {
+                lend,
+                ..RgfxVtSurface::default()
+            },
+            runs: Vec::new(),
+            table: false,
+        })
+    }
+    let dropped = counted(VT_LENDS_DROPPED_HELD);
+    let let_go = surface(4);
+    let_go.letting_go();
+    drop(let_go);
+    assert_eq!(counted(VT_LENDS_DROPPED_HELD), dropped);
+    drop(surface(5));
+    assert_eq!(counted(VT_LENDS_DROPPED_HELD), dropped + 1);
+}
+
 /// VideoToolbox's paravirtual path lists a decoder for each decode entry of the caps of H.264 or
 /// HEVC with a profile, its profiles as VideoToolbox numbers them and its level the caps': no
 /// encode entry, no entry with no profile, and no codec past the caps' count.
@@ -14972,19 +15669,12 @@ fn the_pool_s_blocks_are_the_gpu_s_memory_unless_the_host_s_hypervisor_maps_none
 /// The no-pool line names each reason a device offers no pool for, and none where it offers one
 #[test]
 fn the_no_pool_line_names_why_the_device_offers_no_pool() {
-    assert_eq!(no_pool(true, true, true), None);
+    assert_eq!(no_pool(true, true), None);
     assert_eq!(
-        no_pool(false, false, false),
+        no_pool(false, false),
         Some("the host gave the device no guest addresses for one")
     );
-    assert_eq!(
-        no_pool(true, false, false),
-        Some("the GPU answers no memory heap")
-    );
-    assert_eq!(
-        no_pool(true, true, false),
-        Some("a Windows host offers one to an x86-64 guest alone")
-    );
+    assert_eq!(no_pool(true, false), Some("the GPU answers no memory heap"));
 }
 
 /// A `POOL_TAKE` by context `context` of `length` bytes, as the kext posts it.
@@ -15132,8 +15822,8 @@ fn a_guest_s_pool_block_is_taken_held_by_its_heap_and_given_back() {
     assert_eq!(device.decoder_object_count(), 0);
 }
 
-/// A guest of either architecture is offered the pool on a Linux or macOS host, an x86-64 guest on
-/// a Windows host too, and a guest of a device with none is offered none
+/// A guest of either architecture is offered the pool where its device has one, and a guest of a
+/// device with none is offered none
 #[test]
 fn a_guest_of_either_architecture_is_offered_the_pool() {
     let pool_of = |guest_arch: GuestArch| {
@@ -15157,7 +15847,7 @@ fn a_guest_of_either_architecture_is_offered_the_pool() {
             device.control.shared_pool.is_some(),
         )
     };
-    assert_eq!(pool_of(GuestArch::Arm64), (!cfg!(windows), !cfg!(windows)));
+    assert_eq!(pool_of(GuestArch::Arm64), (true, true));
     assert_eq!(pool_of(GuestArch::X86_64), (true, true));
     let raised = Arc::new(AtomicU32::new(0));
     assert!(headless(&raised).control.shared_pool.is_none());
@@ -15525,4 +16215,46 @@ fn rt_s_window_has_a_sink_on_vulkan() {
     let shown = Arc::new(Shown::default());
     assert!(scanout_sink(&platform, &region, &shown, &presented).is_some());
     assert_eq!(refused(), before);
+}
+
+/// Each dynamic library's create answered other than OK is counted
+/// ([`DYNAMIC_LIBRARY_CREATE_FAILED`]), and logged at WARN once a boot for each status: two
+/// refused and one not found make two lines. Each `VT_MESSAGE` the device refuses is counted
+/// ([`VT_MESSAGE_REFUSED`]), and logged at WARN once a boot for each reason: two of one and one
+/// of another make two lines.
+#[test]
+fn failed_dynamic_libraries_and_refused_vt_messages_are_each_counted_and_logged_once_a_kind() {
+    use crate::platform::counted;
+    use reims_vgpu_vulkan::core::logging;
+
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&lines);
+    assert!(logging::set_hook(
+        log::LevelFilter::Warn,
+        Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
+    ));
+    let libraries = counted(DYNAMIC_LIBRARY_CREATE_FAILED);
+    let messages = counted(VT_MESSAGE_REFUSED);
+    for (seqno, status) in [
+        (1, RGFX_STATUS_REFUSED),
+        (2, RGFX_STATUS_REFUSED),
+        (3, RGFX_STATUS_NOT_FOUND),
+    ] {
+        let create = RGFX_CMD_DYNAMIC_LIBRARY_CREATE;
+        dynamic_library_failed(create, seqno, obj(1, 10 + seqno), status);
+    }
+    for why in [
+        "its runs lie outside the guest RAM the host maps",
+        "its runs lie outside the guest RAM the host maps",
+        "a surface's run table lies outside the guest RAM the host maps",
+    ] {
+        vt_message_refused(0x40, why);
+    }
+    logging::clear_hook();
+    assert_eq!(counted(DYNAMIC_LIBRARY_CREATE_FAILED), libraries + 3);
+    assert_eq!(counted(VT_MESSAGE_REFUSED), messages + 3);
+    let lines = lines.lock().clone();
+    let said = |what: &str| (lines.iter()).filter(|line| line.contains(what)).count();
+    assert_eq!(said("a dynamic library create"), 2, "{lines:?}");
+    assert_eq!(said("a VT_MESSAGE of"), 2, "{lines:?}");
 }

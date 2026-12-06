@@ -335,12 +335,20 @@ Probe: `oracle_passes DEVICE features`.
 | raster-order-group pipeline | made (`areRasterOrderGroupsSupported` 1) | made (1) | made (1) |
 | `supportsTileShaders`, `supportsImageBlocks` (SPI) | 0, 0 | 0, 0 | 1, 1 |
 
-Our stack: memoryless textures are made (m2v). The lane answers `isFramebufferReadSupported`
+Our stack: an x86-64 guest's bundle ends the process at a memoryless texture's descriptor with
+Metal's words, as both x86 GPUs do (`guest/bundle/src/RgfxTexture.mm`,
+`rgfxEndAtInvalidTextureDescriptor`), so none reaches the host. An arm64 guest, whose texture
+rules are an Apple GPU's, sends one, and metal2vulkan's runtime makes it, an image in device memory
+of its own as a Private texture's (from pin 19faf24364; before it, the runtime refused it,
+`Gap::MemorylessTexture`, and the device answered nil). Where it answers otherwise than Metal is
+in [accuracy-ledger.md](../accuracy-ledger.md), "What the platform has not built, and what rt
+refuses". One placed in a heap is made too, at any offset, taking none of the heap, as the M3's
+is. The lane answers `isFramebufferReadSupported`
 no to an x86-64 guest, as AMD does *(class 2: the Vulkan platform's fetch costs most)*, and the
 host GPU's answer to an arm64 guest, as the M3 does (`device_info.rs`, `lane_flags`). It answers
 `supportsTileShaders` and `supportsImageBlocks` no, as both x86 GPUs do (4ee4bcaf0). **Relaxation: none.** With no
 Apple family claimed, guests should ask for none of these; a guest that makes a memoryless
-texture ends on x86 and goes on with ours.
+texture ends on x86, and on arm64 is made by ours.
 
 ## Q6: hazard tracking
 
@@ -544,7 +552,7 @@ Probe: `oracle_caps DEVICE`. Where the x86 GPUs' answers differ from the M3's or
 | `maxBufferLength` | 3208642560 | 2147483648 | 41747087360 | 2147483648 (c795bf3d5; 12821200896 from 4ee4bcaf0, 1099511627776 before) |
 | `maxThreadgroupMemoryLength` | 65536 | 65536 | 32768 | 32768 |
 | `maxComputeThreadgroupMemory` (SPI; oracle_caps 12-02, m3-max-79873 and 79874) | 65536 | 65536 | 65536 | the device info's: for an x86-64 guest the device's `maxThreadgroupMemoryLength` (32752 or 32768), for an arm64 guest 65536, the M3 Max's (65536 for both before the bundle read it, Metal's base's under the feature profile) |
-| `maxArgumentBufferSamplerCount` | 2048 | 2048 | 500000 | 0 |
+| `maxArgumentBufferSamplerCount` | 2048 | 2048 | 500000 | 3999, the runtime's sampler indices, one of which each sampler state an argument buffer names takes (`crates/reims-vgpu-vulkan/src/rt_platform/answers.rs`, `sampler_count`) |
 | `readWriteTextureSupport` | 2 | 1 | 2 | 2 |
 | `minimumLinearTextureAlignmentForPixelFormat:`, `linearTextureAlignmentBytes` | 256 | 256 | 16 | 128, the platform's on the 5080's driver (256 from 4a329e614 to 2026-11-12) |
 | `iosurfaceTextureAlignmentBytes` | 16 | 16 | 16 | |
@@ -555,10 +563,10 @@ Probe: `oracle_caps DEVICE`. Where the x86 GPUs' answers differ from the M3's or
 | `supportsTextureWriteRoundingMode:` of 1 and 2 (oracle_caps 12-02, m3-max-79873 and 79874) | 0, 0 | 0, 0 | 1, 1 | 0, 0, as the x86 GPUs answer: no pipeline create carries a rounding mode (1, 1 before 2026-12-02, the M3's) |
 | `supportsPrimitiveType:` of the raw 5 to 9, which no public `MTLPrimitiveType` names (oracle_caps 12-02, m3-max-79873 and 79874) | 0 | 1 | 1 for 5 to 8, 0 for 9 | 0, as the AMD answers: the runtime draws only the public types (1 for 5 to 8 before 2026-12-02, the M3's) |
 | barycentrics | 1 | 0 | 1 | 1 |
-| `supportsRaytracing`, `supportsFunctionPointers`, `supportsDynamicLibraries` | 1 | 1 | 1 | 0 (lane) |
+| `supportsRaytracing`, `supportsFunctionPointers`, `supportsDynamicLibraries` | 1 | 1 | 1 | 0, the lane's; 1, the runtime's: its compute pipeline states make function handles and visible function tables; 0, the runtime's: it makes no dynamic library (Q30) (`crates/reims-vgpu-vulkan/src/rt_platform/answers.rs`) |
 | `gpuCoreCount` (SPI; oracle_caps 11-16, m3-max-37201 and 37202) | does not respond | does not respond | 40 | an x86-64 guest's device does not respond, and a call raises; an arm64 guest's answers the host's count, 0 where the driver has none (Intel's) |
 | `supportsPlacementSparse` | raises (not implemented) | raises | 1 | 0 |
-| sparse tile sizes | 0x0x0 | n/r | 64x64 and up | 64x64 and up |
+| sparse tile sizes | 0x0x0 | n/r | 64x64 and up | 0x0x0, as the AMD answers: the runtime has no sparse textures, and the device info carries no tile (`crates/reims-vgpu-vulkan/src/rt_platform/answers.rs`) |
 | families | Mac2, Common1-3, Metal3; no Apple | the same | Apple1-9, Metal4 too | as AMD |
 | `supportsFeatureSet:(10002)` | 1 | 0 | 0 | 0 |
 | `featureProfile` (SPI) | 10002 | 10002 | 10 | 10002, the x86 Macs' (Q11); 10001 where the guest's Metal lacks the MTLArchitecture class (macOS 11 and 12) |
@@ -1893,13 +1901,15 @@ nothing by it *(class 3, of the two x86 Macs; the M3 is not measured)*. A preloa
 a kernel on the Intel, and on the AMD only where its install name loads it from a file anyway
 *(class 2)*.
 
-What our stack does (m3-max-21422 on a Radeon 780M and m3-max-21423 on an Iris Xe, macOS 26.7.2
-guests): every answer above as the AMD gives it, but `serializeToURL:`, which writes the library's
-.metallib (3,364 bytes, the offline `metal -dynamiclib` output's bytes, which both Macs read back),
-and `airData`, which answers the same object at each call, with a reference for the caller. A
-preloaded library links only where an install name loads it, as on the AMD, so a kernel links
-only what its install names load from files: the bundle reads each file an install name names in
-the guest's process and sends its library to the host under that name.
+What our stack does: `supportsDynamicLibraries` and `supportsRenderDynamicLibraries` answer NO,
+where both Macs answer YES and NO: the runtime makes no dynamic library
+(`crates/reims-vgpu-vulkan/src/rt_platform/answers.rs`), and the lane carries no render
+pipeline's (`crates/reims-vgpu/src/graphics/device_info.rs`). A dynamic library's make that
+reaches the host answers nil, its refusal (`rt-unbuilt-dynamic-library`,
+`crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs`), and the bundle answers it with an
+MTLDynamicLibraryDomain compilation failure that names the refusal (`newDynamicLibrary:error:`,
+`guest/bundle/src/RgfxMetalDevice+Pipelines.mm`); the refusals the bundle answers before the host,
+of a library not of type dynamic and of a URL or its file, are the AMD's above.
 
 ## Q31: residency sets
 
@@ -2047,7 +2057,7 @@ from the function's AIR, under the module's initialisers run with the values
 (`rgfxAirConstantGlobals`). It does not follow the entry point's body, which costs many times the
 initialisers at every make of the function. It refuses as above in
 `newFunctionWithName:constantValues:error:`, which every other way reaches, with no call to the
-host (`RgfxOverlappingArgumentError`). For this check, the initialisers' evaluator also folds a
+host (`RgfxInvalidLocationError`). For this check, the initialisers' evaluator also folds a
 half constant's value, each half result rounded to the nearest half as LLVM folds one, and the
 compiler's scalar conversions between floats and integers, the calls `air.convert.u.i32.f.f16`
 and the like that its initialisers make (read: the probe's module). Where the AIR does not tell,
@@ -2066,6 +2076,23 @@ the host's compile refuses the pipeline, as before (read from code):
 A stitched library holds stitched visible functions, which have no argument locations, and a
 library of a function array answers the function given whatever the values (oracle_bundle
 libforms2 and libforms3), as Metal's does: neither has a function to refuse here.
+
+Values that leave a present argument's index undecided are refused too (12-03, a probe of
+`guest/bundle/tests/undecided_locations.metal`'s functions, compiled from source on the 5300M of
+a 2019 MacBook Pro under macOS 26.7.1 and on the M3 Max under macOS 27.0.1, the same 110 answers): an
+index a required constant without a value gives, of a buffer, threadgroup memory, a texture, an
+array of textures or a sampler, of a kernel, a vertex or a fragment function, used or not (an
+optional constant read as an index was not probed; the bundle takes it the same way). Metal answers
+MTLLibraryErrorDomain code 3, its description alone, a line for each such argument in their order
+beside the overlap lines above, its location printed as its operands are: the global the module's
+initialiser stores the index in, by name, and the count ("error: texture argument ts has invalid
+location (<_ZL32__metal_implicit_attr_int_expr_2,2>) in k_texarr\n"). Such an argument takes no
+location: one after it at the same index is not an overlap. An argument whose predicate a constant
+without a value decides is left out, and an index of a default (`is_function_constant_defined(k) ?
+k : 3`) is decided. The bundle had taken a required constant given no value as 0 and made such a
+function, the argument at index 0, beside another there or alone; it now refuses as Metal does,
+from the initialisers run with the values and again with a 0 for each constant they lack: a global
+only the second run decides is one the values leave undecided.
 
 ## Q34: what an Apple GPU answers where the x86 Macs' rules differ, and the arm64 guest
 
@@ -2258,7 +2285,7 @@ unchanged. The M3 Max keeps the GPU's writes out under bit 24 and over read-only
 
 What our stack does, on every host: the rt platform makes read-only memory (a no-copy buffer or
 heap of bit 24, and pages the process maps read-only) over a copy of its pages whose GPU writes
-it drops, the pages written whole into the copy at each commit that uses it, so the CPU and the
+it drops, the pages written into the copy at each commit that uses it, so the CPU and the
 command buffers committed after a GPU write read the pages' bytes (accuracy-ledger.md,
 `read-only-pages-written`; `crates/reims-vgpu-vulkan/src/rt_platform/copied.rs`, "Writes
 dropped"). Every GPU write into it completes, dropped: a kernel's and a blit's, as the M3 Max's
@@ -2355,7 +2382,7 @@ refusal; a blit into one from a buffer completes *(class 4: Metal stores them; t
 to metal2vulkan)*. Through an argument buffer the runtime refuses a write of every two-plane
 YCbCr texture, of 503, 507, 542 and 545, whose slot writes it stores, and of 500, whose slot
 writes it drops as Metal does, among them, ending the process at the dispatch *(class 4: the M3
-Max stores them as through a slot, below; metal2vulkan takes them on)*. Measured on ms01's Iris
+Max stores them as through a slot, below; metal2vulkan takes them on)*. Measured on an Iris
 Xe (ANV), m3-max-29517 and m3-max-29593, over
 textures made as the device makes them over a guest's surface plane
 (`gpu::ycbcr::plane_writes`). Only an arm64 guest reaches it: the x86 guests' bundle ends the

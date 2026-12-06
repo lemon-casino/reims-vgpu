@@ -56,6 +56,30 @@ of the same rank: a Ryzen 7 shows as a Core i7, and a Threadripper or an EPYC as
 Intel Core Ultra 7 shows as a Core i7 too. In the guest, `sysctl machdep.cpu.brand_string` still
 reads your processor's own name.
 
+## On a laptop with two GPUs, a VM's window can stay empty
+
+In one report, a laptop running KDE Plasma on Wayland gave its VM the NVIDIA GPU, which couldn't
+draw into the desktop's Wayland windows (the laptop's Intel GPU draws the desktop), so the VM's
+window stayed empty. Before a VM's first window opens, reims-vgpu now asks the VM's GPU whether it
+can draw into a window of your desktop, through Wayland first and then through X11 (XWayland), and
+opens the window through the one that works. If neither works, no window opens, and
+`reims-ctl start` says which of your GPUs draws the desktop, with the command that gives the VM
+that GPU:
+
+```sh
+reims-ctl set mac --gpu 2
+```
+
+On one of our test hosts, an NVIDIA RTX 2080 drew the VM's window through XWayland onto a desktop
+that a Radeon 780M draws, at about the same frame rate as through Wayland. We couldn't make the
+laptop's problem happen on our own hosts, so we'll only know whether this brings that laptop's
+picture back once its owner tries it.
+
+Under KDE Plasma, a window that goes through X11 only appears while a screen is on. If you start a
+VM while your screen is off or blanked, its window opens when you wake the screen. If the window
+hasn't opened after 10 seconds, `reims-ctl start` says so, and says what to try if your screen is on
+and the window still doesn't open.
+
 ## Video on Windows
 
 We've found three bugs when a guest plays 4K H.264 video on a Windows host. We test that on an
@@ -78,6 +102,13 @@ after six plays. An H.264 export in our tests added about 97 MiB a round. On our
 memory is used behind that figure: over two of those 4K plays it grew by 11.5 GiB, while the host's
 available memory didn't drop and its committed memory didn't rise. We haven't measured this on an
 NVIDIA or AMD card on a Windows host.
+
+With Mesa 26.2 on a Windows host, a VP9 video whose picture gets smaller partway through, on a
+frame that isn't a key frame, shows old pictures from that frame on, most likely until its next
+key frame. Mesa's Direct3D 12 video driver turns that frame down and still reports it decoded, so
+nothing tells the guest. Mesa 26.3 changes the code that turns it down; we haven't tried 26.3 yet.
+We've seen this on an Intel UHD 630 with Mesa 26.2.7. VP9 videos that keep one size aren't
+affected.
 
 ## Some video formats don't use your GPU
 
@@ -206,6 +237,32 @@ macOS gets that 2 ms from its own driver for the VM's sound device, which report
 whatever the host does. Telling it the real delay needs a driver of ours in the guest, which we
 don't have yet. We don't know of a workaround.
 
+## Deleting files in macOS doesn't make the VM's disk file smaller
+
+A VM's disk file grows as macOS writes to it, and keeps its size when you delete files in the
+guest: we don't pass macOS's TRIM requests on to the file, because on one of our Linux test hosts
+they held the guest's disk still for seconds at a time. macOS writes new files over the space it
+freed, so the file grows to about the most the guest has held at once, and no further. In our
+test, a new 4 GiB file took only 0.1 GiB more on the host, written over space macOS had freed.
+
+## VMs made before NVMe became the default move their disk to NVMe
+
+New Intel Mac VMs have their disk on NVMe. In our tests it did small random reads 1.7 to 2.9
+times as fast as SATA, and small random writes 2.9 to 3.7 times as fast. A VM made earlier moves
+its disk from SATA to NVMe by itself the next time you start it, and the start tells you it did.
+If the VM still has an installer attached, its disk stays on SATA until you eject the installer,
+and moves at the start after that.
+
+To keep a VM on SATA, or to move it back after the move:
+
+```sh
+reims-ctl set mac --disk-controller ahci
+```
+
+A VM set to SATA stays on SATA. You can also pick the disk controller in the VM's edit form. If
+an older reims-ctl saves the VM's settings, it forgets the SATA choice, and the VM moves to NVMe
+again at its next start with this one.
+
 ## QEMU uses more memory than you gave the VM
 
 Graphics memory that the guest and the GPU share comes from the host, on top of the VM's RAM.
@@ -222,6 +279,15 @@ wait for it. On an RTX 2080, an app that asked for 547 MiB waited 271.5 ms, and 
 was the driver's allocation. On a Radeon RX 550, an app waited 65 ms, 64.4 ms of it the driver's.
 We measured these before a change to how QEMU handles such a request, and we'll update them once
 we've measured again. The driver's part stays either way. We don't know of a workaround yet.
+
+## Preview and Quick Look quit when they show a 3D model on an Apple silicon guest
+
+On an Apple silicon (arm64) guest running macOS 27, opening a 3D model, such as a `.usdz` file, in
+Preview makes Preview quit, and previewing one with Quick Look makes the preview quit. macOS draws
+part of the model's lighting into a texture format that Metal lets programs write only on a GPU
+that reports an Apple GPU family. Our virtual GPU doesn't report one, because it reports a family
+only once it can do everything that family promises. Intel Mac guests aren't affected: Preview
+shows 3D models there.
 
 ## A macOS debug kernel may not start on an AMD host
 
@@ -241,6 +307,24 @@ To start such a kernel, turn this off for that VM. In its `vm.toml`
 cpu_flags = "+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check,x-avx512-xstate=off"
 ```
 
+## A borderless window can start an Intel Mac guest at 60 Hz
+
+When a VM's window is borderless, the Mac inside it can run at your screen's refresh rate or at
+lower rates your screen offers. The first time an Intel Mac guest's disk starts on a screen it
+hasn't seen, macOS starts it at 60 Hz whenever 60 Hz is one of those rates, even on a faster
+screen. In our tests on a 120 Hz screen, a fresh guest disk started at 60 Hz in all four boots,
+and the next start of one of those disks ran at 120 Hz; that second part rests on one pair of
+boots. Switching the guest's display to 120 Hz takes effect at once. To have it start at your
+screen's rate, set the VM's refresh rate to it (`reims-ctl set NAME --refresh-rate 120`), and
+the guest is offered that one rate alone. macOS may then start at a smaller size. In our tests on
+a 3840x2400 screen at 120 Hz, a fresh guest disk started at 1680x1050, scaled up to fill the
+window, in all three boots, and macOS didn't list the full 3840x2400 size at 120 Hz. You can
+pick another size, such as 1920x1200, in Displays settings.
+
+A rate that doesn't divide your screen's rate evenly also judders a little: at 50 Hz on a 120 Hz
+screen, each frame stays up for two or three of the screen's refreshes in turn. Rates that divide
+it, such as 60 Hz on a 120 Hz screen, don't.
+
 ## Animations can run late on an Intel integrated GPU
 
 On a Linux host with an Intel Iris Xe Graphics (Core i9-13900H), a web page that animates once per
@@ -250,8 +334,9 @@ finish each frame within one refresh.
 
 ## The pointer can move differently while the guest shares its screen
 
-When a game hides the mouse cursor while the window has captured input, the window hands the game
-your mouse's own movement instead of your host's pointer. Some apps hide the cursor too when they
+When a game hides the mouse cursor while its window has the keyboard and your pointer is over the
+guest's picture, the window hands the game your mouse's own movement instead of your host's
+pointer. Some apps hide the cursor too when they
 record or share the screen, and draw it into the picture themselves. On an Intel (x86-64) macOS
 guest, the pointer stays normal through macOS's own screen recording, whose hidden cursor the
 window tells apart from a game's, and through Screen Sharing, which doesn't hide the cursor. A
@@ -263,9 +348,9 @@ games: it then moves by your mouse's own movement and the guest's mouse settings
 on to another of the VM's displays.
 
 If the pointer switches while the guest's screen is shared or recorded, press the release chord
-once (Ctrl+Alt+Super, Ctrl+Alt+Win on Windows, or ⌃⌥⌘ on a Mac, where Window ▸ Release Input does
-the same). The pointer then stays normal until macOS shows its cursor again, which it does when
-the recording or share stops, even if you click back into the guest's picture meanwhile.
+once (Ctrl+Alt+Super, Ctrl+Alt+Win on Windows, or ⌃⌥⌘ on a Mac). The pointer then stays normal
+until macOS shows its cursor again, which it does when the recording or share stops, even if you
+switch to another window and back meanwhile.
 
 ## Touchpad scrolling moves in steps of 10 points on Intel Mac guests
 
@@ -275,6 +360,17 @@ adds up. macOS's own driver counts scrolling in whole steps, and nothing a devic
 a step smaller. The guest also gets the distance only, not the gesture: macOS doesn't see a swipe
 begin or end. arm64 guests scroll through their own virtual tablet instead, which gets the
 gesture too.
+
+## Bluetooth's service restarts every 32 seconds on Intel Mac guests
+
+An Intel Mac guest has no Bluetooth, because the VM has no Bluetooth controller. macOS's Bluetooth
+service, bluetoothd, starts anyway. It looks for a controller for about 30 seconds, gives up and
+quits, and macOS starts it again right away. That repeats every 32 seconds for as long as the guest
+runs, and each round starts a process and writes about 1,600 lines to the guest's log, about 50 a
+second (seen on macOS 26.7.2). We don't know of a way to turn it off. The guest accepts
+`sudo launchctl disable system/com.apple.bluetoothd`, but once the guest restarts, macOS no longer
+lists the service as disabled and starts it again. Apple silicon guests don't have this problem:
+their bluetoothd starts once and stays running.
 
 ## A stuck GPU closes the VM when it restarts
 
@@ -292,6 +388,35 @@ GPU work that runs longer than 30 seconds, on a driver that never stops it, ends
 The drivers we test stop hung work well before that (AMD's after 2 seconds, Intel's within 25),
 so this only happens on a GPU no driver recovered. Start the VM again. If it happens again, send
 us QEMU's log.
+
+## A write to a texture's memory can be lost in a rare case
+
+On some hosts, making a texture over the guest's own memory copies that memory out and back: the
+GPU driver lays the texture out first, and we copy the bytes back over it. The copy takes well
+under 4 ms. A write the guest makes to those bytes in that time is lost, and a read may see other
+bytes, where a real Mac keeps the write and reads the guest's bytes. The guest's usual writes wait
+for the copy: a write under a lock of the surface for writing, and the writes of the thread that
+made a texture over a buffer of its own memory once the make returns. What still loses a write is
+another thread writing those bytes with no lock during the copy, or a device other than the CPU
+(another device's DMA) writing them then. A lock for reading waits for nothing, so a read under it
+during the copy may see other bytes. We know of no app that does any of these.
+
+| Host | Copies the memory out and back |
+|---|---|
+| A Mac | each such texture |
+| Windows, with an integrated GPU | each such texture |
+| Linux, with an Intel integrated GPU | where it takes the memory by its address |
+| Linux, with an AMD integrated GPU | none we have seen: it takes the memory as a dma-buf |
+| A discrete GPU | none |
+
+## A shader can still reach memory an app freed, for a few seconds
+
+If an app frees a buffer but keeps its GPU address, a shader that uses that address afterwards can
+still reach the buffer's old memory for up to about 12 seconds, even after macOS has given that
+memory to something else in the guest. On a real Mac, that use faults instead. This happens because
+reims-vgpu keeps the host's mapping of that memory for a while after the guest lets it go: setting it
+up again each time the guest reused it made scrolling stutter on an Intel integrated GPU. The memory
+it can reach is the same VM's own, never the host's or another VM's.
 
 ## On a Mac
 

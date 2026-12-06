@@ -167,8 +167,10 @@ reims-vgpu-graphics, reims-vgpu-video-*  <-  reims-vgpu  <-  reims-vgpu-c  <-  Q
 - **The window** (`reims-vgpu-window`) is the device's own window (D51), and knows nothing of
   devices. Its pure logic is unit-tested with no AppKit or SDL: `geometry` (the image's rectangle
   in the window, the pointer's position in the guest's mode, the buttons), `keymap` (key codes to
-  USB usages, by position), `keys` (modifiers and held keys), `capture` (who gets the keyboard, and
-  where the pointer may go), `scroll` (wheel and trackpad deltas to notches, or smooth with their
+  USB usages, by position), `keys` (modifiers and held keys), `grab` (when the window holds the
+  keyboard's grab, the release chord, the title that names it, and where the pointer is sent),
+  `game` and `beyond` (when the host's pointer is held, for a game or a drag past the image's
+  edge), `scroll` (wheel and trackpad deltas to notches, or smooth with their
   gestures' phases), `policy` (the modes and density offered for a host screen) and `env` (the
   `REIMS_VGPU_WINDOW_*` variables). `handle.rs` is the `Window` the device holds, `Send` and `Sync`
   with no AppKit object in it; `present.rs` is `FrameSink`, the trait it draws through, and the
@@ -179,8 +181,7 @@ reims-vgpu-graphics, reims-vgpu-video-*  <-  reims-vgpu  <-  reims-vgpu-c  <-  Q
     `sendEvent:`, the menu, the activity against App Nap, Quit, and the screens' changes;
     `shell.rs` the `NSWindow` and its delegate; `view.rs` the layer-hosting content view over a
     `CAMetalLayer`; `input.rs` the events to the host's callbacks, deciding over plain values;
-    `cursor.rs` the guest's glyph as an `NSCursor`; `hotkeys.rs` the system's hot keys, off while
-    the window captures the keyboard; `render.rs` the render thread. Through SDL3
+    `cursor.rs` the guest's glyph as an `NSCursor`; `render.rs` the render thread. Through SDL3
     (`REIMS_VGPU_WINDOW_IMPL=sdl`, in a build with the `macos-sdl` feature, on by default) SDL's
     shell and cursor (`sdl/`) run on the main thread inside the same application, with AppKit's
     events given to the same `InputState`.
@@ -625,9 +626,10 @@ The Rust API is owned Rust types over the device, which the C API wraps one to o
 - **The window** (`window.rs`, D51). A `WindowConfig` makes the device's `Window` (the window
   crate's), which keeps its size: the device offers the guest the window's size in pixels, its
   width rounded down to a multiple of 16 and its height to even, as its first mode, then the
-  smaller modes of its ratio (`reims-vgpu-graphics`' `display::offered_modes`), and tells the
-  guest when the person resizes it. At a smaller mode the window's draw scales the frame to fill
-  it (`graphics/sink.rs`, "Sizes"). Once the device exists the window gets
+  smaller modes of its ratio, and on a screen above 1x one larger mode, 4/3 of its width
+  (`reims-vgpu-graphics`' `display::offered_modes`), and tells the guest when the person resizes
+  it. At a smaller or the larger mode the window's draw scales the frame to fill it
+  (`graphics/sink.rs`, "Sizes"). Once the device exists the window gets
   its sink. `graphics/rt_window.rs`'s sink (`RtScanoutSink`) makes a presenter over a swapchain
   of the window's surface (on macOS one of its `CAMetalLayer`) on rt's device
   (`rt_platform/swapchain.rs`), which draws into the swapchain's next image, commits, and presents

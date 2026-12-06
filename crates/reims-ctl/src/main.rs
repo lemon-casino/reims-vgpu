@@ -6,6 +6,8 @@
 mod ambrosia;
 #[cfg(test)]
 mod build_stamp;
+#[cfg(test)]
+mod build_version;
 mod cli;
 mod copy;
 mod create;
@@ -26,9 +28,11 @@ mod prebuilt;
 mod processor;
 mod qemu;
 mod qmp;
+mod record;
 mod reims_util;
 mod restore;
 mod runtime;
+mod snapshot;
 #[cfg(test)]
 mod testenv;
 mod tui;

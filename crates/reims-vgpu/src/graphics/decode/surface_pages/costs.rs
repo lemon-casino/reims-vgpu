@@ -74,7 +74,7 @@ use crate::platform::ApiPlatform;
 const BLOCK: u64 = RGFX_CONTEXT_ALLOCATIONS_OFFSET + 0x4000;
 
 /// The guest physical address of the RAM's first byte.
-pub(in crate::graphics::decode) const RAM: u64 = 0x1_0000_0000;
+pub(in crate::graphics) const RAM: u64 = 0x1_0000_0000;
 
 const MIB: u64 = 1 << 20;
 
@@ -85,7 +85,7 @@ struct Case {
     run: u64,
 }
 
-/// The surfaces measured: a 4K BGRA layer (the msi panel's 3840x2400), a tile of 1 and of 4 MiB,
+/// The surfaces measured: a 4K BGRA layer (a laptop panel's 3840x2400), a tile of 1 and of 4 MiB,
 /// and a 48 MP image's 8000x6000 BGRA pages, each in runs of one guest page, and the layer also in
 /// runs of 64 KiB and of 2 MiB.
 fn cases(page: u64) -> Vec<Case> {
@@ -214,9 +214,9 @@ impl Step {
 /// The guest's RAM as the host maps it, and what keeps it: its mapping, which the leases on it
 /// hold too ([`Ram::lease`]), so it is unmapped once the last of them and the RAM have gone, as
 /// QEMU's RAM stays mapped while anything of the device's may name it.
-pub(in crate::graphics::decode) struct Ram {
-    pub(in crate::graphics::decode) map: MemoryMap,
-    pub(in crate::graphics::decode) at: *mut u8,
+pub(in crate::graphics) struct Ram {
+    pub(in crate::graphics) map: MemoryMap,
+    pub(in crate::graphics) at: *mut u8,
     mapping: Arc<RamMapping>,
 }
 
@@ -226,7 +226,7 @@ impl Ram {
     /// platform's imports of the RAM, whose releases hold the lease or a view, keep the RAM
     /// mapped until the last of them went, however late the platform runs them. The platform's
     /// lease goes first ([`LeasedRam`]).
-    pub(in crate::graphics::decode) fn lease(&self, held: Box<dyn Any + Send + Sync>) -> Lease {
+    pub(in crate::graphics) fn lease(&self, held: Box<dyn Any + Send + Sync>) -> Lease {
         Arc::new(LeasedRam {
             held: Some(held),
             _mapping: Arc::clone(&self.mapping),
@@ -286,7 +286,7 @@ fn unmap(at: *mut u8, _length: u64) {
 /// QEMU's `memory-backend-memfd` seals it (`F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL`), since
 /// udmabuf refuses a memfd not sealed against shrinking; on Windows a view of a pagefile-backed
 /// section, as QEMU's Windows build backs the guest's RAM; anonymous memory on macOS.
-pub(in crate::graphics::decode) fn guest_ram(length: u64, touched: bool) -> Ram {
+pub(in crate::graphics) fn guest_ram(length: u64, touched: bool) -> Ram {
     #[cfg(target_os = "linux")]
     let (at, file) = {
         use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};

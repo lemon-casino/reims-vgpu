@@ -272,7 +272,8 @@ void rgfxNoteCopyRefused(std::atomic<bool> &logged, NSString *what, RgfxTexture 
 id<MTLCommandQueue> rgfxCopyQueue(id<MTLDevice> device)
 {
 	static char key;
-	static std::mutex lock;
+	// Never destroyed: a copy may be made on any thread while the process exits.
+	static std::mutex &lock = *new std::mutex();
 	if (device == nil) {
 		return nil;
 	}
@@ -1250,6 +1251,7 @@ bool rgfxTexturePastLength(MTLTextureDescriptor *d, uint64_t maxLength)
 	BOOL _allowGPUOptimizedContents;
 	MTLTextureCompressionType _compressionType;
 	BOOL _framebufferOnly; // the descriptor's private framebufferOnly (RgfxMetalPrivate.h)
+	BOOL _isDrawable;      // the descriptor's private isDrawable (RgfxMetalPrivate.h)
 	uint64_t _number;      // uniqueIdentifier
 	// A shared texture's (sharedTextureWithDescriptor:, textureFromSharedHandle:): the kext's
 	// calls, borrowed from the device as the serializer is; its token, made at its first handle,
@@ -1395,10 +1397,17 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 		return nil;
 	}
 	RgfxTextureDescriptor desc = rgfxTextureDescriptorFromMTL(descriptor);
+	// Over a buffer over the app's own pages, the create returns once the device made the
+	// texture, where the kext takes such creates answered: a make over pages may copy their bytes
+	// out and back, and the app's writes after the create are its own (RgfxRingWriter::
+	// tryPostAnswered).
+	const bool answered =
+	    [buffer isKindOfClass:[RgfxBuffer class]] && [(RgfxBuffer *)buffer rgfxOverPagesItself];
 	RgfxCreated created =
 	    linear ? serializer->createLinearTextureFromBuffer([buffer rgfxObjId], offset, bytesPerRow,
-	                                                       bytesPerImage, desc)
-	           : serializer->createTextureFromBuffer([buffer rgfxObjId], offset, bytesPerRow, desc);
+	                                                       bytesPerImage, desc, answered)
+	           : serializer->createTextureFromBuffer([buffer rgfxObjId], offset, bytesPerRow, desc,
+	                                                 answered);
 	if (created.resource_id == 0) {
 		return nil;
 	}
@@ -1435,10 +1444,11 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 
 // The bytes the texture takes: its buffer's, for one made over a buffer (measured on the M3 Max
 // under macOS 27.0.1: a texture of four rows over buffers of 5000, 65536 and 200000 bytes
-// answers 5000, 65536 and 212992, each buffer's allocatedSize); the size its Automatic heap
-// placed it by, for one made there (measured on the M3 Max under macOS 27: a texture's
-// heapTextureSizeAndAlignWithDescriptor: size); else every level of every slice and sample, in
-// its format's blocks (0 for a format not sized here).
+// answers 5000, 65536 and 212992, each buffer's allocatedSize); none for a Memoryless one made in
+// a heap, of either type (measured on the M3 Max under macOS 27.0.1, metal2vulkan's probe
+// memoryless_load_heap.m); the size its Automatic heap placed it by, for one made there (measured
+// on the M3 Max under macOS 27: a texture's heapTextureSizeAndAlignWithDescriptor: size); else
+// every level of every slice and sample, in its format's blocks (0 for a format not sized here).
 - (NSUInteger)allocatedSize
 {
 	if (_parent != nil) {
@@ -1446,6 +1456,9 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 	}
 	if (_buffer != nil) {
 		return _buffer.allocatedSize;
+	}
+	if (self.storageMode == MTLStorageModeMemoryless && [super heap] != nil) {
+		return 0; // it takes none of its heap
 	}
 	if (self.rgfxHeapRangeSize != 0) {
 		return static_cast<NSUInteger>(self.rgfxHeapRangeSize); // its Automatic heap's size of it
@@ -1638,6 +1651,8 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 		_compressionType = descriptor.compressionType;
 	_framebufferOnly = [descriptor respondsToSelector:@selector(framebufferOnly)] &&
 	                   [(id<RgfxMetalTextureDescriptor>)descriptor framebufferOnly];
+	_isDrawable = [descriptor respondsToSelector:@selector(isDrawable)] &&
+	              [(id<RgfxMetalTextureDescriptor>)descriptor isDrawable];
 }
 
 - (void)dealloc
@@ -2781,13 +2796,19 @@ RGFX_RESOURCE_SPI
 	return 0;
 }
 
-// The device's textures are no drawable's, and are shown unrotated: Metal answers NO and 0 for
-// every texture an app makes (private, shared, IOSurface and views).
+// A texture answers the private isDrawable of the descriptor it was made from
+// (rgfxTakeDescriptor:), which a CAMetalLayer sets on its drawables' descriptors: YES for a
+// drawable's texture, NO for every texture an app makes (private, shared, IOSurface) and for a
+// view, which is made from no descriptor. Metal answers the same for a drawable's texture and an
+// app's (RgfxMetalPrivate.h). CoreImage reads it of the texture it renders to, and takes a texture
+// that answers NO as one whose rows run from the picture's bottom.
 - (BOOL)isDrawable
 {
-	return NO;
+	return _isDrawable;
 }
 
+// The device's textures are shown unrotated: Metal answers 0 for every texture an app makes
+// (private, shared, IOSurface and views).
 - (NSUInteger)rotation
 {
 	return 0;

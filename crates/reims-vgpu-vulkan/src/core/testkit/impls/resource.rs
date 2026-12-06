@@ -4,10 +4,12 @@
 //! state's raising getters) log their selector and arguments and consult the script; the free
 //! getters read the models.
 
+use std::sync::Arc;
+
 use super::super::calllog::Arg;
 use super::super::objects::{
-    FakeVariant, Fk, Kind, Model, Prepared, PreparedGrid, ResourceCommon, TexDesc, TextureModel,
-    World, kind,
+    AnyHandle, FakeVariant, Fk, Kind, Model, Prepared, PreparedGrid, ResourceCommon, TexDesc,
+    TextureLies, TextureModel, World, kind,
 };
 use super::super::platform::FakePlatform;
 use super::{Backing, fatal, new_buffer, new_texture};
@@ -251,6 +253,30 @@ impl Buffer<FakePlatform> for Fk<kind::Buffer> {
         self.buffer(|m| m.contents)
     }
 
+    /// A dma-buf buffer's memory ([`GpuDevice::new_dma_buf_buffer_of_length_padding_unobserved`]
+    /// on Linux): a new descriptor of the memfd its bytes are a shared mapping of, the whole of
+    /// them its allocation, so that a write through a mapping of it lands in the bytes the
+    /// device's work reads. `Err` for any other buffer, as the platform's default.
+    ///
+    /// [`GpuDevice::new_dma_buf_buffer_of_length_padding_unobserved`]: crate::core::platform::device::GpuDevice::new_dma_buf_buffer_of_length_padding_unobserved
+    #[cfg(target_os = "linux")]
+    fn export_dma_buf(&self) -> Result<ExportedMemory, String> {
+        let (mem, length) = match &self.state().model {
+            Model::Buffer(m) => (m.mem.clone(), m.length),
+            _ => (None, 0),
+        };
+        let fd = (mem.as_ref())
+            .and_then(|region| region.file())
+            .ok_or_else(|| "the platform exports no buffer's memory as a dma-buf".to_owned())?;
+        Ok(ExportedMemory {
+            fd,
+            allocation_size: mem.map_or(length, |region| region.len()),
+            offset: 0,
+            length,
+            dedicated: true,
+        })
+    }
+
     fn did_modify_range(&self, on: OnFault, range: NsRange) -> RaiseResult<()> {
         self.act(Policy::On(on), "didModifyRange:", vec![Arg::val(&range)])
     }
@@ -300,7 +326,7 @@ impl Buffer<FakePlatform> for Fk<kind::Buffer> {
                 Arg::U64(bytes_per_row),
                 Arg::U64(bytes_per_image),
             ],
-            |w| (!refused).then(|| new_texture(w, desc, Some(parent), false)),
+            |w| (!refused).then(|| over(w, desc, parent, offset, bytes_per_row)),
         )
     }
 
@@ -322,7 +348,7 @@ impl Buffer<FakePlatform> for Fk<kind::Buffer> {
                 Arg::U64(offset),
                 Arg::U64(bytes_per_row),
             ],
-            |w| (!refused).then(|| new_texture(w, desc, Some(parent), false)),
+            |w| (!refused).then(|| over(w, desc, parent, offset, bytes_per_row)),
         )
     }
 
@@ -343,7 +369,7 @@ impl Buffer<FakePlatform> for Fk<kind::Buffer> {
                 Arg::U64(offset),
                 Arg::U64(bytes_per_row),
             ],
-            |w| (!refused).then(|| new_texture(w, desc, Some(parent), false)),
+            |w| (!refused).then(|| over(w, desc, parent, offset, bytes_per_row)),
         )
     }
 
@@ -368,9 +394,27 @@ impl Buffer<FakePlatform> for Fk<kind::Buffer> {
                 Arg::Bool(plane.planar),
                 Arg::val(&plane.facts),
             ],
-            |w| Some(new_texture(w, desc, Some(parent), false)),
+            |w| Some(over(w, desc, parent, plane.offset, plane.bytes_per_row)),
         )
     }
+}
+
+/// A texture of `desc` in place over the buffer `parent`, from `offset`, rows `bytes_per_row`
+/// apart ([`TextureLies::OverBuffer`]).
+fn over(
+    w: &Arc<World>,
+    desc: TexDesc,
+    parent: AnyHandle,
+    offset: u64,
+    bytes_per_row: u64,
+) -> Fk<kind::Texture> {
+    let texture = new_texture(w, desc, Some(parent), false);
+    let lies = TextureLies::OverBuffer {
+        offset,
+        bytes_per_row,
+    };
+    texture.with_model_mut(|m: &mut TextureModel| m.lies = Some(lies));
+    texture
 }
 
 impl Texture<FakePlatform> for Fk<kind::Texture> {
@@ -629,9 +673,13 @@ impl Texture<FakePlatform> for Fk<kind::Texture> {
 
     /// Each live texture made as a view of this one is made a view of `onto`, each logged on
     /// the view as [`RETARGET`] with `onto` and its resource index, in the order they were made;
-    /// a view of one of them keeps viewing it. A scripted `Nil` at any view refuses it: no view
-    /// moves, `None`.
+    /// a view of one of them keeps viewing it. A view made of this one later is a view of `onto`
+    /// ([`TextureModel::onto`]), and this one is retargeted once, as on the Vulkan platform. A
+    /// scripted `Nil` at any view refuses it: no view moves, `None`.
     fn retarget_views(&self, onto: &<FakePlatform as Platform>::Texture) -> Option<u64> {
+        if self.texture(|m| m.onto.is_some()) {
+            return None;
+        }
         let world = self.world();
         let me = self.id();
         let views: Vec<Fk<kind::Texture>> = (world.live(kind::Texture::CLASS).into_iter())
@@ -650,6 +698,7 @@ impl Texture<FakePlatform> for Fk<kind::Texture> {
         for view in &views {
             view.with_model_mut(|m: &mut TextureModel| m.parent = Some(onto.erase()));
         }
+        self.with_model_mut(|m: &mut TextureModel| m.onto = Some(onto.id()));
         Some(crate::core::num::ToU64::to_u64(views.len()))
     }
 }
@@ -729,7 +778,14 @@ impl Heap<FakePlatform> for Fk<kind::Heap> {
             Policy::Caught,
             "newTextureWithDescriptor:offset:",
             vec![Arg::obj(descriptor), Arg::U64(offset)],
-            |w| (!misplaced).then(|| new_texture(w, desc, Some(parent), false)),
+            |w| {
+                (!misplaced).then(|| {
+                    let texture = new_texture(w, desc, Some(parent), false);
+                    let lies = TextureLies::InHeap { offset };
+                    texture.with_model_mut(|m: &mut TextureModel| m.lies = Some(lies));
+                    texture
+                })
+            },
         )
     }
 
@@ -1145,6 +1201,10 @@ pub struct PipelineModel {
     pub common: ResourceCommon,
     /// A compute pipeline's `staticThreadgroupMemoryLength`.
     pub static_threadgroup_memory_length: u64,
+    /// The name of the function a compute pipeline was made from by
+    /// `newComputePipelineStateWithFunction:error:`, whose stand-in its dispatches run
+    /// ([`crate::core::testkit::stand_in`]); `None` for any other pipeline.
+    pub function: Option<String>,
     /// A mesh render pipeline's answers, in the order of [`MeshLimits`]'s fields (all 0 for any
     /// other pipeline).
     pub mesh: MeshLimits,

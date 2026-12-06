@@ -1258,7 +1258,6 @@ pub unsafe extern "C" fn rvg_graphics_device_cursor_position_at(
     })
 }
 
-
 /// Quiesces the graphics device prior to VM RAM & state snapshotting: pauses VBLANK/rings,
 /// drains pending compiles/workers, flushes dirty device-cached IOSurfaces back to Guest RAM,
 /// and waits for GPU idle.
@@ -1266,9 +1265,7 @@ pub unsafe extern "C" fn rvg_graphics_device_cursor_position_at(
 /// # Safety
 /// `device` is a live graphics device handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rvg_graphics_device_quiesce(
-    device: *mut RvgGraphicsDevice,
-) -> RvgStatus {
+pub unsafe extern "C" fn rvg_graphics_device_quiesce(device: *mut RvgGraphicsDevice) -> RvgStatus {
     ffi::export(|| {
         // SAFETY: the caller's contract.
         let d = unsafe { live(device, "rvg_graphics_device_quiesce") };

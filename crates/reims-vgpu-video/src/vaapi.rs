@@ -33,7 +33,7 @@ pub use va::SharedTexture;
 /// On Windows, a picture's planes drawn from its shared texture into two textures of one plane
 /// each, which another device imports (`PlaneDraw::draw`).
 #[cfg(windows)]
-pub use va::{PlaneDraw, PlaneTargets};
+pub use va::{DrawError, PlaneDraw, PlaneTargets, Waited, WaitedOn};
 
 pub use va::{Vp9Decoder, vp9_decoder};
 
@@ -47,7 +47,7 @@ pub use va::{
 pub(crate) use va::target_probe;
 
 /// The tests' runtime with an exit gate, which the NVIDIA arm's tests run on too.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) use va::gated;
 
 pub use va::{

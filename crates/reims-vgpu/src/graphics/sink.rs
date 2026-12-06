@@ -8,13 +8,15 @@
 //! pixels, its width rounded down to a multiple of 16 and its height to even, so the image is the
 //! whole drawable, or, for a drawable of other pixels, all of it but up to 15 columns and a row,
 //! which stay black: the layout draws that mode a guest pixel to a pixel, at the drawable's top
-//! left (`geometry::offered_mode`); or a smaller mode of its ratio (`reims-vgpu-graphics`'
-//! `display::offered_modes`), which the layout scales to fill the drawable, the window keeping
-//! its size. One rule draws what the display shows, the scanout or a presented surface: a copy
+//! left (`geometry::offered_mode`); or a smaller mode of its ratio, or on a screen above 1x a
+//! larger one, a HiDPI mode's backing (`reims-vgpu-graphics`' `display::offered_modes`), which
+//! the layout scales to fill the drawable, the window keeping its size. One rule draws what the
+//! display shows, the scanout or a presented surface: a copy
 //! where it is the size of the image's place (the layout's region), and otherwise a draw of the
 //! display's present shaders (core's [`DisplayPipelineCache`]), which sample it over the whole
-//! region, filtering linearly, so it fills the region whatever its size: a smaller mode, and the
-//! guest's last mode while the window is resized and the guest not yet following. The scanout's
+//! region, filtering linearly, so it fills the region whatever its size: a smaller mode, the
+//! larger one, and the guest's last mode while the window is resized and the guest not yet
+//! following. The scanout's
 //! draw samples a texture over the scanout's pixels in its import (below), made at its first such
 //! draw and kept with the import; where the platform refuses it the draw is `None`, counted as
 //! the display's refused view is ("The display's view"). At the display's first mode the draw is
@@ -2177,7 +2179,7 @@ mod tests {
         *shown.scanout.lock() = Some(SCANOUT);
         let presented = Arc::new(Presented::<FakePlatform>::default());
         let draw = ScanoutDraw::new(Arc::clone(&platform), &region, &shown, &presented).unwrap();
-        let drawable = texture(&draw, 80);
+        let drawable = drawable(&draw);
         (platform, draw, presented, drawable)
     }
 
@@ -2289,7 +2291,7 @@ mod tests {
         let display_0 = Arc::new(Shown::default());
         let draw =
             ScanoutDraw::new(Arc::clone(&platform), &region, &display_0, &presented).unwrap();
-        let drawable = texture(&draw, 80);
+        let drawable = drawable(&draw);
         assert!(drawn_shown(&draw, &drawable, WHOLE).is_none());
 
         let display_1 = Arc::new(Shown {
@@ -2878,6 +2880,22 @@ mod tests {
             pixel_format: format,
             width: 64,
             height: 32,
+            ..TextureDesc::default()
+        });
+        draw.device
+            .new_texture(OnFault::Die, &descriptor)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// A 64 × 32 BGRA8 drawable, which the display renders into: of
+    /// `MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget`, as a frame target's.
+    fn drawable(draw: &ScanoutDraw<FakePlatform>) -> <FakePlatform as Platform>::Texture {
+        let descriptor = draw.platform.texture_descriptor(&TextureDesc {
+            pixel_format: 80,
+            width: 64,
+            height: 32,
+            usage: 0x1 | 0x4,
             ..TextureDesc::default()
         });
         draw.device
@@ -3896,6 +3914,54 @@ mod tests {
         assert_eq!(viewports(&platform, mark), [viewport_over(WHOLE)]);
     }
 
+    /// A frame larger than its place, a mode above the window's size (the backing of a HiDPI
+    /// mode the display offers on a screen above 1x), is sampled over its whole place by the
+    /// present shaders, never copied, as a smaller one is: the scanout through a texture over its
+    /// pixels in its pages' import, and a BGRA8 surface through the display's view of it
+    #[test]
+    fn a_frame_larger_than_its_place_is_sampled_over_it() {
+        let (platform, draw, presented, drawable) = rig();
+        let log = platform.call_log();
+        // The larger mode a 64 × 32 window is offered (4/3 of its width, rounded down to 16, at
+        // its ratio), its rows at the kexts' 256-byte alignment.
+        let larger = Scanout {
+            width: 80,
+            height: 40,
+            stride: 512,
+            offset: SCANOUT.offset,
+        };
+        *draw.shown.scanout.lock() = Some(larger);
+        let mark = log.mark();
+        let _ = draw.encode(&drawable, WHOLE, None, None).expect("a draw");
+        let import = draw.import.lock();
+        let (made_for, over) =
+            (import.as_ref().unwrap().texture.as_ref()).expect("a texture over the scanout");
+        assert_eq!(*made_for, larger);
+        assert_eq!(count_since(&platform, mark, NEW_OVER_BUFFER), 1);
+        assert_eq!(count_since(&platform, mark, COPY_IN), 0);
+        assert_eq!(fragment_textures(&platform, mark), [(over.id(), 0)]);
+        assert_eq!(viewports(&platform, mark), [viewport_over(WHOLE)]);
+        drop(import);
+
+        let surface = texture_sized(&draw, 80, (80, 40));
+        let view = Arc::<ShownView<FakePlatform>>::default();
+        *presented.texture.lock() = Some(ShownTexture {
+            texture: surface.clone_ref(),
+            view: Arc::clone(&view),
+            hold: Arc::new(DisplayHold {
+                span: None,
+                answers: Mutex::default(),
+                queued: false,
+            }),
+        });
+        let mark = log.mark();
+        let _ = draw.encode(&drawable, WHOLE, None, None).expect("a draw");
+        assert_eq!(starting(&platform, mark, "copyFrom"), 0);
+        let viewed = view.made().expect("the display's view");
+        assert_eq!(fragment_textures(&platform, mark), [(viewed.id(), 0)]);
+        assert_eq!(viewports(&platform, mark), [viewport_over(WHOLE)]);
+    }
+
     /// Where the platform refuses the texture over the scanout's pixels a draw of another size
     /// would sample, the draw answers nothing, the refusal counted as the display's refused view:
     /// nothing is encoded; the next draw makes the texture and draws through it
@@ -4452,27 +4518,47 @@ mod tests {
     #[test]
     fn on_vulkan_a_smaller_frame_fills_its_place() {
         let platform = crate::rt_test_end::platform();
-        crate::entry::run(|_| a_smaller_frame_fills_its_place(&platform));
+        crate::entry::run(|_| a_frame_fills_its_place(&platform, 2, 8));
     }
 
-    /// [`on_vulkan_a_smaller_frame_fills_its_place`]'s body, inside the library's entry.
-    fn a_smaller_frame_fills_its_place<P: ApiPlatform>(platform: &Arc<P>) {
+    /// On the Vulkan platform a frame larger than its place, a HiDPI mode's backing at 4/3 of the
+    /// window's size, fills it, sampled down over it: an 8 x 8 scanout of four colours, a 4 x 4
+    /// block each, its rows 256 bytes apart from a room's start, and an 8 x 8 BGRA8 surface of
+    /// them, drawn over a 6 x 6 drawable. Filtered linearly, each drawable pixel's texels lie in
+    /// one block at that step, so each of its 3 x 3 quarters is its block's colour
+    #[test]
+    fn on_vulkan_a_larger_frame_fills_its_place() {
+        let platform = crate::rt_test_end::platform();
+        crate::entry::run(|_| a_frame_fills_its_place(&platform, 8, 6));
+    }
+
+    /// [`on_vulkan_a_smaller_frame_fills_its_place`]'s and
+    /// [`on_vulkan_a_larger_frame_fills_its_place`]'s body, inside the library's entry: a `side`
+    /// x `side` frame of four blocks, red, green, blue and white, as the scanout and as a BGRA8
+    /// surface, each drawn over a `place` x `place` drawable, whose corners are the blocks'
+    /// colours; where the frame is larger, each quarter of the drawable is its block's colour, and
+    /// otherwise no pixel of it is black.
+    fn a_frame_fills_its_place<P: ApiPlatform>(platform: &Arc<P>, side: usize, place: usize) {
         use reims_vgpu_graphics::wire::{RGFX_ALLOCATIONS_OFFSET, RGFX_SCANOUT_STRIDE_ALIGN};
 
-        // Red, green, blue and white, BGRA8, row by row.
+        // Red, green, blue and white, BGRA8: the blocks' colours, row by row.
         const COLOURS: [[u8; 4]; 4] = [
             [0, 0, 255, 255],
             [0, 255, 0, 255],
             [255, 0, 0, 255],
             [255, 255, 255, 255],
         ];
+        // The colour of the block (or the drawable's quarter) at `(x, y)` of a square of `of`.
+        let block = |x: usize, y: usize, of: usize| COLOURS[(y * 2 / of) * 2 + x * 2 / of];
+        let row_bytes =
+            |y: usize| -> Vec<u8> { (0..side).flat_map(|x| block(x, y, side)).collect() };
         let region = Arc::new(crate::platform::test_region(
             &**platform,
             reims_vgpu_graphics::REGION_SIZE as usize,
         ));
         let stride = RGFX_SCANOUT_STRIDE_ALIGN;
-        for row in 0..2 {
-            let bytes: Vec<u8> = COLOURS[row * 2..row * 2 + 2].concat();
+        for row in 0..side {
+            let bytes = row_bytes(row);
             // SAFETY: the row lies inside the region, mapped while it lives.
             unsafe {
                 let at = RGFX_ALLOCATIONS_OFFSET as usize + row * stride as usize;
@@ -4481,8 +4567,8 @@ mod tests {
         }
         let shown = Arc::new(Shown::default());
         *shown.scanout.lock() = Some(Scanout {
-            width: 2,
-            height: 2,
+            width: side as u32,
+            height: side as u32,
             stride,
             offset: RGFX_ALLOCATIONS_OFFSET,
         });
@@ -4502,8 +4588,8 @@ mod tests {
                 .unwrap()
                 .unwrap()
         };
-        let surface = new_texture(0x1, 2);
-        let pixels = COLOURS.concat();
+        let surface = new_texture(0x1, side as u64);
+        let pixels: Vec<u8> = (0..side).flat_map(row_bytes).collect();
         // SAFETY: the bytes live across the call, which copies them out.
         let range = unsafe {
             HostRange::new(
@@ -4515,20 +4601,20 @@ mod tests {
             .replace_region(
                 MtlRegion {
                     origin: MtlOrigin::new(0, 0, 0),
-                    size: MtlSize::new(2, 2, 1),
+                    size: MtlSize::new(side as u64, side as u64, 1),
                 },
                 0,
                 0,
                 range,
-                8,
-                16,
+                side as u64 * 4,
+                pixels.len() as u64,
             )
             .unwrap();
-        let place = PixelRect {
+        let rect = PixelRect {
             x: 0,
             y: 0,
-            width: 8,
-            height: 8,
+            width: place as u64,
+            height: place as u64,
         };
         for source in ["the scanout", "the surface"] {
             *presented.texture.lock() = (source == "the surface").then(|| ShownTexture {
@@ -4540,8 +4626,8 @@ mod tests {
                     queued: false,
                 }),
             });
-            let target = new_texture(0x1 | 0x4, 8);
-            let (command_buffer, hold) = drawn_shown(&draw, &target, place).expect(source);
+            let target = new_texture(0x1 | 0x4, place as u64);
+            let (command_buffer, hold) = drawn_shown(&draw, &target, rect).expect(source);
             command_buffer.commit(OnFault::Die).unwrap();
             command_buffer.wait_until_completed(OnFault::Die).unwrap();
             assert_eq!(
@@ -4550,18 +4636,27 @@ mod tests {
                 "{source}"
             );
             drop(hold);
-            let mut bytes = vec![0; 8 * 8 * 4];
-            platform.read_pixels(&target, &mut bytes, 8 * 4);
+            let mut bytes = vec![0; place * place * 4];
+            platform.read_pixels(&target, &mut bytes, place * 4);
             let at = |x: usize, y: usize| -> [u8; 4] {
-                bytes[(y * 8 + x) * 4..][..4].try_into().unwrap()
+                bytes[(y * place + x) * 4..][..4].try_into().unwrap()
             };
+            let last = place - 1;
             assert_eq!(
-                [at(0, 0), at(7, 0), at(0, 7), at(7, 7)],
+                [at(0, 0), at(last, 0), at(0, last), at(last, last)],
                 COLOURS,
                 "{source}: the corners"
             );
-            let black = (0..64).find(|p| at(p % 8, p / 8) == [0, 0, 0, 255]);
-            assert_eq!(black, None, "{source}: a black pixel in its place");
+            let mut pixels = (0..place * place).map(|p| (p % place, p / place));
+            if side > place {
+                let unlike = pixels
+                    .map(|(x, y)| (x, y, at(x, y)))
+                    .find(|&(x, y, px)| px != block(x, y, place));
+                assert_eq!(unlike, None, "{source}: a pixel unlike its block");
+            } else {
+                let black = pixels.find(|&(x, y)| at(x, y) == [0, 0, 0, 255]);
+                assert_eq!(black, None, "{source}: a black pixel in its place");
+            }
         }
     }
 }

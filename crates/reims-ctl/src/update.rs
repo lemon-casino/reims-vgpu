@@ -11,6 +11,10 @@
 //! The checkout's branch is the channel an update follows: master is stable, and development
 //! gets changes first. Choosing a channel checks its branch out before the script runs, so the
 //! script that builds is that branch's own, and later updates stay on it.
+//!
+//! A reims-ctl that an operating system's package installed (`packaged.toml` beside its tree,
+//! [`crate::install::packaged`]) builds no update: the system's updates replace it, and `update`
+//! names the command that runs them ([`refuse_packaged`]).
 
 use crate::install::Install;
 use crate::paths;
@@ -81,9 +85,11 @@ pub enum Outcome {
 
 /// Updates from the checkout, first switching it to `channel`'s branch where one is given. Where
 /// the install is already the latest commit of that branch ([`current`]), it says so and builds
-/// nothing; scripts/install-ctl.sh run by hand builds it again.
+/// nothing; scripts/install-ctl.sh run by hand builds it again. A system's package is refused
+/// ([`refuse_packaged`]).
 pub fn update(channel: Option<Channel>) -> Result<Outcome> {
-    let i = Install::load().with_context(|| {
+    refuse_packaged(crate::install::packaged_here())?;
+    let i = Install::load()?.with_context(|| {
         format!(
             "no install record: run {} in your reims-vgpu checkout once, and reims-ctl update \
              can use it from then on",
@@ -116,6 +122,18 @@ pub fn update(channel: Option<Channel>) -> Result<Outcome> {
         bail!("the update failed (exit {})", status.code().unwrap_or(-1));
     }
     Ok(Outcome::Updated)
+}
+
+/// An error naming the system's own update command where `packaged`, [`crate::install::packaged`]
+/// of this reims-ctl, says an operating system's package installed it: that system's updates
+/// replace it, and a build of its own would put another reims-ctl and QEMU beside the package's,
+/// which the package's reims-ctl would not run. `reims-ctl update` exits with 1 on it, as on any
+/// error, so a script tells "nothing was built" from an update. An error reading it is passed on.
+pub fn refuse_packaged(packaged: Result<Option<crate::install::Packaged>>) -> Result<()> {
+    match packaged? {
+        Some(p) => bail!("{}", p.note()),
+        None => Ok(()),
+    }
 }
 
 /// Runs `cmd`, which an update runs on the console (the install script's bash, git), to its end,
@@ -345,15 +363,30 @@ fn replaced(path: &Path, then: &BinaryFile) -> bool {
     BinaryFile::of(path).is_some_and(|now| now != *then)
 }
 
-/// What a start refuses where this process's binary, at `exe`, was replaced since it started
-/// ([`binary_replaced`]): it carries the guest's kexts and the device's option ROM of its own
-/// build, which it would give the VM, and the QEMU it starts, with the library in it, is the
-/// install's, the newer build's.
+/// Refuses, with [`replaced_note`], where this process's binary was replaced since it started
+/// ([`binary_replaced`]). What it carries of its own build, the guest's kexts, the device's
+/// option ROM and an arm64 VM's bundle, is not the build of the QEMU and library the install
+/// holds now, so it refuses what would pair them: a VM's start, an OpenCore image made with the
+/// kexts, a VM's create and the QEMU command it prints.
+pub fn refuse_replaced() -> Result<()> {
+    refuse(binary_replaced())
+}
+
+/// [`refuse_replaced`]'s answer where `replaced` is what [`binary_replaced`] found.
+fn refuse(replaced: Option<PathBuf>) -> Result<()> {
+    match replaced {
+        Some(exe) => bail!("{}", replaced_note(&exe)),
+        None => Ok(()),
+    }
+}
+
+/// What [`refuse_replaced`] says where this process's binary, at `exe`, was replaced since it
+/// started.
 pub fn replaced_note(exe: &Path) -> String {
     format!(
         "reims-ctl was updated since this one started ({} holds another build now): quit it and \
-         run reims-ctl again. This one carries older macOS drivers and option ROM than the QEMU \
-         it would start, which can keep the guest from using its GPU",
+         run reims-ctl again. This one carries the macOS drivers and option ROM of its own \
+         build, which don't match the installed QEMU and can keep the guest from using its GPU",
         paths::tilde(exe)
     )
 }
@@ -377,6 +410,20 @@ pub fn restart_path(exe: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reims-ctl that a system's package installed builds no update and names the system's
+    /// command, as an error, which reims-ctl exits with 1 for (main.rs), so a script tells it
+    /// from an update; one with no package's file goes on to its install's record.
+    #[test]
+    fn a_packaged_reims_ctl_names_the_system_s_update_instead() {
+        let p = crate::install::Packaged {
+            update: "sudo pacman -Syu".into(),
+        };
+        let e = refuse_packaged(Ok(Some(p))).unwrap_err();
+        assert!(format!("{e:#}").contains("run sudo pacman -Syu"), "{e:#}");
+        assert!(refuse_packaged(Ok(None)).is_ok());
+        assert!(refuse_packaged(Err(anyhow::anyhow!("parse packaged.toml"))).is_err());
+    }
 
     /// A binary replaced since this process started is run from its path again, which holds the
     /// new one; a path that is there, or names no replaced file, is run as it is.
@@ -448,6 +495,41 @@ mod tests {
         );
     }
 
+    /// On Windows the installer sets the running reims-ctl aside before it installs the new one:
+    /// it renames it beside itself (`NAME.old-N`), which the process keeps running, and copies
+    /// it back to its path. The copy has the same bytes, length and time of last write, but it is
+    /// another file, so the binary noted there counts as replaced from then on, before the
+    /// install writes the new build over the copy. The file set aside is still the one noted.
+    /// Until the binary is replaced nothing is refused; after that, what would pair this build's
+    /// kexts and ROM with the install's QEMU is refused with the note.
+    #[test]
+    fn a_binary_set_aside_and_copied_back_is_replaced() {
+        let d = std::env::temp_dir().join(format!("reims-ctl-aside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let bin = d.join("reims-ctl.exe");
+        std::fs::write(&bin, "build a").unwrap();
+        let noted = BinaryFile::of(&bin).unwrap();
+        let before = refuse(replaced(&bin, &noted).then(|| bin.clone())).is_ok();
+        let aside = d.join("reims-ctl.exe.old-0");
+        std::fs::rename(&bin, &aside).unwrap();
+        std::fs::copy(&aside, &bin).unwrap();
+        let f = std::fs::File::options().write(true).open(&bin).unwrap();
+        f.set_modified(std::fs::metadata(&aside).unwrap().modified().unwrap())
+            .unwrap();
+        drop(f);
+        let copied_back = replaced(&bin, &noted);
+        let aside_kept = !replaced(&aside, &noted);
+        let refused = refuse(copied_back.then(|| bin.clone())).map_err(|e| format!("{e:#}"));
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(
+            (before, copied_back, aside_kept),
+            (true, true, true),
+            "(nothing refused before, the copy is another file, the one set aside is the same)"
+        );
+        assert_eq!(refused, Err(replaced_note(&bin)));
+    }
+
     /// A start removes what the installer set aside, reims-ctl's and reims-util's `NAME.old-N`,
     /// and leaves the programs themselves and every other file, a near name's among them.
     #[test]
@@ -495,13 +577,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let bin = d.join("sleeper");
-        std::fs::copy("/bin/sleep", &bin).unwrap();
+        // The running binary is this test binary, copied, idling in install's idle test, as the
+        // prune test's QEMU does: a copy of /bin/sleep ran no sleep where /bin/sleep is uutils'
+        // one binary of every utility (Ubuntu 26.04's coreutils), which picks the utility by its
+        // file's name, whatever argv[0] says ("coreutils: unknown program 'sleeper'", GitHub's
+        // ubuntu-26.04 runner, 2026-12-04).
+        let this = std::env::current_exe().unwrap();
+        std::fs::copy(&this, &bin).unwrap();
         // The copy's write handle is closed, but another test's child forked while it was open
         // holds it until that child execs, and an exec of a file open for writing fails with
         // ETXTBSY: spawn again until that child has let go of it.
         let busy = std::time::Instant::now();
         let mut child = loop {
-            match Command::new(&bin).arg("30").spawn() {
+            let spawned = Command::new(&bin)
+                .args(["--exact", "install::tests::idle_as_a_qemu"])
+                .env("REIMS_CTL_TEST_IDLE", "1")
+                .stdout(std::process::Stdio::null())
+                .spawn();
+            match spawned {
                 Err(e)
                     if e.raw_os_error() == Some(libc::ETXTBSY)
                         && busy.elapsed() < std::time::Duration::from_secs(10) =>
@@ -524,7 +617,7 @@ mod tests {
         }
         // cargo install --force: the new binary written beside, then renamed over the old.
         let new = d.join("sleeper.new");
-        std::fs::copy("/bin/sleep", &new).unwrap();
+        std::fs::copy(&this, &new).unwrap();
         std::fs::rename(&new, &bin).unwrap();
         let named = std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
         let _ = child.kill();

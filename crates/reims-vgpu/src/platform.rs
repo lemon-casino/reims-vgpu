@@ -21,6 +21,7 @@ use reims_vgpu_vulkan::core::platform::values::{PagesAccess, TextureDesc};
 use reims_vgpu_vulkan::core::raise::OnFault;
 use reims_vgpu_vulkan::core::rt::{Executor, Job, SerialQueue};
 use reims_vgpu_vulkan::core::sync::Mutex;
+use reims_vgpu_vulkan::rt_platform::RestoreFence;
 
 use crate::memory::MemoryMap;
 
@@ -28,9 +29,8 @@ use crate::memory::MemoryMap;
 /// ([`ApiPlatform::view_imports`]): given the device, the view's first byte, on a host page, its
 /// length, how the block's process maps its pages (read-only: the import then drops the GPU's
 /// writes to them, as Metal's GPU does; and unchanging: it may then read them once), and what
-/// runs once the platform freed the import (which holds the view's mapping until then), the
-/// import's GPU address, at the view's first byte, and what forgets the block, which runs as the
-/// last buffer over the view at that address goes. `None` where the platform refuses it, counted.
+/// runs once the platform freed the import (which holds the view's mapping until then), its
+/// [`ViewImport`]. `None` where the platform refuses it, counted.
 pub type ViewImports<P> = Arc<
     dyn Fn(
             &<P as Platform>::Device,
@@ -38,21 +38,56 @@ pub type ViewImports<P> = Arc<
             u64,
             PagesAccess,
             Box<dyn FnOnce() + Send>,
-        ) -> Option<(u64, Box<dyn FnOnce() + Send>)>
+        ) -> Option<ViewImport>
         + Send
         + Sync,
 >;
 
+/// A pages block's view imported as a block the platform knows ([`ViewImports`]): the import's
+/// GPU address, at the view's first byte, what forgets the block, which runs as the last buffer
+/// over the view at that address goes, and its [`KnownSwitch`].
+pub type ViewImport = (u64, Box<dyn FnOnce() + Send>, KnownSwitch);
+
+/// What switches a platform's known import of a pages block's view ([`ViewImports`]) between
+/// known and not, the import kept either way: `false` forgets the block for now, so no buffer
+/// pinned at an address in it is made in it, and `true` knows it again at its address. It answers
+/// whether the block is known after. Once the forget that [`ViewImports`] answers ran, it knows
+/// nothing again.
+pub type KnownSwitch = Arc<dyn Fn(bool) -> bool + Send + Sync>;
+
+/// A [`KnownSwitch`] that keeps no state and answers what it is asked: the tests' fakes, whose
+/// imports no pin resolves in.
+#[cfg(test)]
+pub(crate) fn fake_known_switch() -> KnownSwitch {
+    Arc::new(|known| known)
+}
+
 /// Why the platform made no shape's image in place over its surface's pages
-/// ([`ApiPlatform::shape_image_in_place`]): a short name, lowercase words joined by hyphens, which
-/// the caches count the refusal under (`rt-shape-in-place-refused-<why>`). The rt platform's are
-/// rt's own causes of a texture over host memory that is not in place.
+/// ([`ApiPlatform::shape_image_in_place`]), and where the refusal holds for every buffer of a kind
+/// of memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InPlaceRefused(pub &'static str);
+pub struct InPlaceRefused {
+    /// A short name, lowercase words joined by hyphens, which the caches count the refusal under
+    /// (`rt-shape-in-place-refused-<why>`). The rt platform's are rt's own causes of a texture
+    /// over host memory that is not in place.
+    pub why: &'static str,
+    /// The kind of memory the refused buffer's bytes lie in, as
+    /// [`ApiPlatform::pages_memory_kind`] names it, where the refusal comes from the descriptor
+    /// and that kind alone, so it holds for a texture of the same descriptor over any buffer of
+    /// that kind at any place: the caches then ask no further import of it
+    /// (`graphics::decode::surface_cache`'s `shapes`, "In place"). `None` where it depends on
+    /// the buffer or its place, or the kind is not known.
+    pub memory: Option<&'static str>,
+}
 
 impl InPlaceRefused {
     /// The platform makes no image in place: the default.
-    pub const UNBUILT: InPlaceRefused = InPlaceRefused("unbuilt");
+    pub const UNBUILT: InPlaceRefused = InPlaceRefused::of("unbuilt");
+
+    /// A refusal for `why` that depends on the buffer or its place.
+    pub const fn of(why: &'static str) -> InPlaceRefused {
+        InPlaceRefused { why, memory: None }
+    }
 }
 
 /// What the API asks of a platform beyond core's: the process's instance, its GPU device, a
@@ -97,9 +132,7 @@ pub trait ApiPlatform: Platform {
     fn metal_device(&self, registry_id: Option<u64>) -> Option<Self::Device>;
 
     /// Copies the whole of `texture` into `dst`: `height` rows of `width * 4` bytes, each
-    /// `bytes_per_row` after the last. The caller has checked that `dst` holds them. The tests'
-    /// read-back of what a draw wrote: the display's reads take their pixels from their target's
-    /// buffer (`graphics::read`), with no call here.
+    /// `bytes_per_row` after the last. The caller has checked that `dst` holds them.
     fn read_pixels(&self, texture: &Self::Texture, dst: &mut [u8], bytes_per_row: usize);
 
     /// A texture of `desc` on `device` of the platform's own, for a helper the guest never
@@ -144,22 +177,36 @@ pub trait ApiPlatform: Platform {
         false
     }
 
+    /// The kind of memory every import of a surface's pages the platform makes on `device` lies
+    /// in, known before the import, where it makes them all one way: the kind a refusal of a
+    /// shape's image in place names ([`InPlaceRefused::memory`]), which the caches keep a
+    /// refusal of a descriptor by, so that a later shape of that descriptor imports no pages only
+    /// to be refused. `None` where the kind is chosen at each import, as by default: no refusal is
+    /// kept.
+    fn pages_memory_kind(&self, device: &Self::Device) -> Option<&'static str> {
+        let _ = device;
+        None
+    }
+
     /// A shape's image of `desc` on `device` in place over its surface's pages
     /// ([`ApiPlatform::shapes_in_place`]): a texture over `over`, a buffer over the host's import
     /// of the pages, whose texels are the pages' bytes from `offset`, rows `bytes_per_row` apart,
     /// read and written there by every use with no copy, the bytes the guest's CPU wrote there
-    /// before the make and after its return kept. Refused where the platform would make it any
-    /// other way, with its why ([`InPlaceRefused`]): the caller then makes the shape's image as
-    /// before. Refused as [`InPlaceRefused::UNBUILT`] by default.
+    /// before the make and after its return kept. A make that copies the bytes out and back
+    /// around the image's first layout move runs `fence` around that span, in which a write of
+    /// them is lost, and is refused with the fence's why where it refuses
+    /// (`reims_vgpu_vulkan::rt_platform::RestoreFence`). Refused where the platform would make it
+    /// any other way, with its why ([`InPlaceRefused`]): the caller then makes the shape's image
+    /// as before. Refused as [`InPlaceRefused::UNBUILT`] by default.
     fn shape_image_in_place(
         &self,
         device: &Self::Device,
         over: &Self::Buffer,
         desc: &TextureDesc,
-        offset: u64,
-        bytes_per_row: u64,
+        (offset, bytes_per_row): (u64, u64),
+        fence: &mut dyn RestoreFence,
     ) -> Result<Self::Texture, InPlaceRefused> {
-        let _ = (device, over, desc, offset, bytes_per_row);
+        let _ = (device, over, desc, offset, bytes_per_row, fence);
         Err(InPlaceRefused::UNBUILT)
     }
 
@@ -343,9 +390,8 @@ pub(crate) use dma_buf::host_dma_buf;
 
 #[cfg(any(test, feature = "testkit"))]
 mod fake {
-    use reims_vgpu_vulkan::core::platform::Handle as _;
+    use reims_vgpu_vulkan::core::testkit::FakePlatform;
     use reims_vgpu_vulkan::core::testkit::platform::FAKE_REGISTRY_ID;
-    use reims_vgpu_vulkan::core::testkit::{Arg, FakePlatform};
 
     use super::*;
 
@@ -395,20 +441,12 @@ mod fake {
             }
         }
 
-        /// Zeros, logged as rt's read-back is sent (`getBytes:bytesPerRow:fromRegion:
-        /// mipmapLevel:` on the texture), so a test sees each read-back.
         fn read_pixels(
             &self,
-            texture: &<Self as Platform>::Texture,
+            _texture: &<Self as Platform>::Texture,
             dst: &mut [u8],
-            bytes_per_row: usize,
+            _bytes_per_row: usize,
         ) {
-            self.call_log().push(
-                texture.id(),
-                "MTLTexture",
-                "getBytes:bytesPerRow:fromRegion:mipmapLevel:",
-                vec![Arg::U64(u64::try_from(bytes_per_row).unwrap_or(u64::MAX))],
-            );
             dst.fill(0);
         }
     }

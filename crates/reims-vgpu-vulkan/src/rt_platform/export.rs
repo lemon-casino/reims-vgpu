@@ -53,13 +53,15 @@
 //!
 //! **Refusals.** Where rt makes no exported block (a device that exports no opaque fd, a dma-buf
 //! without the foreign queue family, a limit) or no buffer in it, the call answers `None` and the
-//! caller makes the buffer as any other: counted ([`EXPORT_REFUSED_CODE`]), the process's first
-//! with a line naming rt's error. rt copies no frame for it. Options of a storage mode other than
-//! Private are declined uncounted (rt exports Private memory alone), the caller's make counting
-//! what Metal refuses of them.
+//! caller makes the buffer as any other: counted ([`EXPORT_REFUSED_CODE`]), the first of each
+//! kind of rt's error with a line naming it (docs/conventions.md). rt copies no frame for it.
+//! Options of a storage mode other than Private are declined uncounted (rt exports Private memory
+//! alone), the caller's make counting what Metal refuses of them.
 
-use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::os::fd::OwnedFd as NativeHandle;
+#[cfg(windows)]
+use std::os::windows::io::OwnedHandle as NativeHandle;
 
 use metal2vulkan_runtime as rt;
 
@@ -68,6 +70,7 @@ use crate::core::platform::resource::ExportedMemory;
 use super::RtObj;
 use super::buffer::{self, RtBuffer};
 use super::device::RtDevice;
+use super::unbuilt::classed;
 
 /// The log target of the exports' lines.
 const TARGET: &str = "reims_vgpu_vulkan::rt_platform";
@@ -79,13 +82,26 @@ pub const EXPORT_REFUSED_CODE: &str = "rt-refused-export";
 /// The bytes a byte the caller names lies on a multiple of in the exported memory.
 const ALIGNED_TO: u64 = 256;
 
+/// The platform's opaque external-memory handle kind: an opaque fd on Unix, an opaque Win32 NT
+/// handle on Windows.
+pub(super) const fn opaque_handle() -> rt::ExportHandle {
+    #[cfg(unix)]
+    {
+        rt::ExportHandle::OpaqueFd
+    }
+    #[cfg(windows)]
+    {
+        rt::ExportHandle::OpaqueWin32
+    }
+}
+
 /// What an exportable buffer keeps of its export (the module's docs).
 pub(super) struct Exported {
     /// The exported block, whose acquire the buffer records.
     block: rt::Block,
-    /// rt's fd of the block's memory, which each export duplicates.
-    fd: OwnedFd,
-    /// The kind of `fd`.
+    /// rt's handle of the block's memory, which each export duplicates.
+    native: NativeHandle,
+    /// The kind of `native`.
     handle: rt::ExportHandle,
     /// The allocation's bytes, which an import names.
     size: u64,
@@ -93,22 +109,24 @@ pub(super) struct Exported {
     offset: u64,
 }
 
-/// Whether the process refused an exportable buffer yet.
-static REFUSED_SAID: AtomicBool = AtomicBool::new(false);
-
 /// Counts rt's refusal `why` of an exportable buffer for `sel` ([`EXPORT_REFUSED_CODE`]); the
-/// process's first writes its line.
+/// first of each kind of `why` writes its line, the rest at debug (docs/conventions.md).
 fn refused(sel: &'static str, why: &dyn std::fmt::Display) {
     crate::answer::count_kind(EXPORT_REFUSED_CODE);
-    if !REFUSED_SAID.swap(true, Ordering::Relaxed) {
-        log::warn!(
-            target: TARGET,
-            kind:% = EXPORT_REFUSED_CODE;
-            "{sel}: metal2vulkan-runtime makes no exportable buffer ({why}); the buffer is made as \
-             any other, and the host's video lands its pictures another way \
-             ({EXPORT_REFUSED_CODE}), counted from here"
-        );
-    }
+    log::warn!(
+        target: TARGET,
+        kind:% = why;
+        "{sel}: metal2vulkan-runtime makes no exportable buffer ({why}); the buffer is made as \
+         any other, and the host's video lands its pictures another way \
+         ({EXPORT_REFUSED_CODE}), counted from here"
+    );
+}
+
+/// Counts rt's refusal `error` of an exportable buffer for `sel` as [`refused`] does, the error
+/// said with its class first, which is then its line's kind ([`classed`]): two errors of one class
+/// that differ by a value are one kind.
+fn refused_by_rt(sel: &'static str, error: &rt::Error) {
+    refused(sel, &classed(error));
 }
 
 /// The offset in a block at which a buffer starts whose byte `aligned_byte` lies on a multiple
@@ -215,20 +233,20 @@ fn memory(
     let (block, export) = match made {
         Ok(made) => made,
         Err(error) => {
-            refused(sel, &error);
+            refused_by_rt(sel, &error);
             return None;
         }
     };
     let made = match device.rt().new_buffer(block.id, offset, length, Some(0)) {
         Ok(made) => made,
         Err(error) => {
-            refused(sel, &error);
+            refused_by_rt(sel, &error);
             return None;
         }
     };
     let exported = Exported {
         block,
-        fd: export.handle,
+        native: export.handle,
         handle,
         size: export.size,
         offset,
@@ -237,10 +255,10 @@ fn memory(
 }
 
 impl Exported {
-    /// The memory as a new fd of `handle`'s kind, with what an import names, for a buffer of
+    /// The memory as a new handle of `handle`'s kind, with what an import names, for a buffer of
     /// `length` bytes, once the block's making has completed (the module's docs, "The ready
     /// point"); `Err` says why not: an export of another kind, a failed ready wait, or a failed
-    /// `dup`.
+    /// duplicate.
     pub(super) fn export(
         &self,
         handle: rt::ExportHandle,
@@ -253,11 +271,14 @@ impl Exported {
             ));
         }
         (self.block.wait_until_ready())
-            .map_err(|error| format!("the exported block's ready wait: {error}"))?;
-        let fd =
-            (self.fd.try_clone()).map_err(|error| format!("a new fd of the export: {error}"))?;
+            .map_err(|error| format!("the exported block's ready wait: {}", classed(&error)))?;
+        let native = (self.native.try_clone())
+            .map_err(|error| format!("a new handle of the export: {error}"))?;
         Ok(ExportedMemory {
-            fd,
+            #[cfg(unix)]
+            fd: native,
+            #[cfg(windows)]
+            handle: native,
             allocation_size: self.size,
             offset: self.offset,
             length,
@@ -298,6 +319,70 @@ mod tests {
             .map_or(0, |(_, n)| n)
     }
 
+    /// Each refused exportable buffer is counted ([`EXPORT_REFUSED_CODE`]), and the first of each
+    /// kind of rt's why is logged at WARN, the rest at debug (docs/conventions.md): two whys of
+    /// two kinds twice each make two lines.
+    #[test]
+    fn each_refused_export_is_counted_and_logged_once_a_kind() {
+        use std::sync::Arc;
+
+        use crate::core::logging;
+        use crate::core::sync::Mutex;
+
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&lines);
+        assert!(logging::set_hook(
+            log::LevelFilter::Warn,
+            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
+        ));
+        let before = counted(EXPORT_REFUSED_CODE);
+        let sel = "newBufferWithLength:options:";
+        for _ in 0..2 {
+            refused(sel, &"the device exports no opaque fd");
+            refused(sel, &"no memory type holds the buffer");
+        }
+        logging::clear_hook();
+        assert_eq!(counted(EXPORT_REFUSED_CODE) - before, 4);
+        let lines = lines.lock().clone();
+        let said = (lines.iter())
+            .filter(|line| line.contains("makes no exportable buffer ("))
+            .count();
+        assert_eq!(said, 2, "{lines:?}");
+    }
+
+    /// rt's refusals of one class that differ by a value, the handle asked for, are one kind: the
+    /// first logged at WARN, the next at debug, both counted
+    #[test]
+    fn rt_s_refusals_of_one_class_are_one_kind() {
+        use std::sync::Arc;
+
+        use crate::core::logging;
+        use crate::core::sync::Mutex;
+
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&lines);
+        assert!(logging::set_hook(
+            log::LevelFilter::Warn,
+            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
+        ));
+        let before = counted(EXPORT_REFUSED_CODE);
+        let sel = "newBufferWithLength:options:";
+        let no_export = |handle| rt::Error::Limit(rt::Limit::NoExport { handle });
+        refused_by_rt(sel, &no_export(rt::ExportHandle::OpaqueFd));
+        refused_by_rt(sel, &no_export(rt::ExportHandle::DmaBuf));
+        logging::clear_hook();
+        assert_eq!(counted(EXPORT_REFUSED_CODE) - before, 2);
+        let lines = lines.lock().clone();
+        let said: Vec<_> = (lines.iter())
+            .filter(|line| line.contains("makes no exportable buffer ("))
+            .collect();
+        assert_eq!(said.len(), 1, "{lines:?}");
+        assert!(
+            said[0].contains("(Limit-NoExport; the device exports no OpaqueFd)"),
+            "{said:?}"
+        );
+    }
+
     /// An exported buffer of `length` bytes is kept by a lost device's walk by its block's number
     /// and its offset in it, rt's, as rt's fault line names the block, with no range or block of
     /// its own (`super::super::fault::buffer_parts`).
@@ -312,6 +397,18 @@ mod tests {
         assert_eq!((held.context, held.id, held.storage), (3, 7, 2));
     }
 
+    #[cfg(unix)]
+    fn raw_handle(exported: &ExportedMemory) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd as _;
+        exported.fd.as_raw_fd()
+    }
+
+    #[cfg(windows)]
+    fn raw_handle(exported: &ExportedMemory) -> std::os::windows::io::RawHandle {
+        use std::os::windows::io::AsRawHandle as _;
+        exported.handle.as_raw_handle()
+    }
+
     /// Exportable buffers on the GPU the test holds, where its device exports an opaque fd: a
     /// Private buffer of the asked length at a GPU address, its byte 32 on a multiple of 256
     /// bytes of its memory where asked; each export a new fd of the dedicated allocation, which
@@ -324,7 +421,6 @@ mod tests {
     /// make answers `None`.
     #[test]
     fn exportable_buffers_on_vulkan() {
-        use std::os::fd::AsRawFd as _;
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         let on = OnFault::Return;
@@ -335,7 +431,7 @@ mod tests {
         let made = device.new_exportable_buffer_of_length(on, length, 0x20, Some(32));
         let Some(buffer) = made.expect("never a raise") else {
             assert_eq!(counted(EXPORT_REFUSED_CODE), refusals + 1);
-            println!("the device exports no opaque fd: refused, counted");
+            println!("the device exports no opaque handle: refused, counted");
             return;
         };
         assert_eq!(counted(EXPORT_REFUSED_CODE), refusals);
@@ -356,7 +452,7 @@ mod tests {
             2,
             "each export waits for the block's making"
         );
-        assert_ne!(first.fd.as_raw_fd(), second.fd.as_raw_fd());
+        assert_ne!(raw_handle(&first), raw_handle(&second));
         assert_eq!((first.offset + 32) % 256, 0);
         assert_eq!(first.offset, 224);
         assert!(first.dedicated && first.length == length);
@@ -403,7 +499,6 @@ mod tests {
     /// make answers `None`.
     #[test]
     fn dma_buf_buffers_on_vulkan() {
-        use std::os::fd::AsRawFd as _;
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         let on = OnFault::Return;
@@ -428,7 +523,7 @@ mod tests {
         assert_eq!(buffer.fault_address(), None);
         let first = buffer.export_dma_buf().expect("an export");
         let second = buffer.export_dma_buf().expect("another");
-        assert_ne!(first.fd.as_raw_fd(), second.fd.as_raw_fd());
+        assert_ne!(raw_handle(&first), raw_handle(&second));
         assert_eq!(first.offset, 224);
         assert_eq!((first.offset + 32) % 256, 0);
         assert!(first.dedicated && first.length == length);
@@ -461,21 +556,19 @@ mod tests {
     /// other storage make the eager make's buffer, or none, as it does.
     #[test]
     fn deferred_exportable_buffers_on_vulkan() {
-        use std::os::fd::AsRawFd as _;
-
         use crate::core::platform::resource::{MemoryFor, SurfaceHandle};
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         let on = OnFault::Return;
         let length = 3840 * 2160 * 3 / 2 + 32;
-        for handle in [SurfaceHandle::OpaqueFd, SurfaceHandle::DmaBuf] {
+        for handle in [SurfaceHandle::Opaque, SurfaceHandle::DmaBuf] {
             let export = |buffer: &RtObj<RtBuffer>, as_handle: SurfaceHandle| match as_handle {
-                SurfaceHandle::OpaqueFd => buffer.export_memory(),
+                SurfaceHandle::Opaque => buffer.export_memory(),
                 SurfaceHandle::DmaBuf => buffer.export_dma_buf(),
             };
             let other = match handle {
-                SurfaceHandle::OpaqueFd => SurfaceHandle::DmaBuf,
-                SurfaceHandle::DmaBuf => SurfaceHandle::OpaqueFd,
+                SurfaceHandle::Opaque => SurfaceHandle::DmaBuf,
+                SurfaceHandle::DmaBuf => SurfaceHandle::Opaque,
             };
             let refusals = counted(EXPORT_REFUSED_CODE);
             let made =
@@ -514,7 +607,7 @@ mod tests {
             assert_ne!(buffer.gpu_address(), 0);
             assert_eq!(counted(EXPORT_REFUSED_CODE), refusals);
             let second = export(&buffer, handle).expect("another");
-            assert_ne!(first.fd.as_raw_fd(), second.fd.as_raw_fd());
+            assert_ne!(raw_handle(&first), raw_handle(&second));
             assert_eq!(first.offset, 224);
             assert!(first.dedicated && first.length == length);
             assert!(first.allocation_size >= first.offset + length);
@@ -535,9 +628,7 @@ mod tests {
 
             let shared = device.new_deferred_exportable_buffer_of_length(on, 4096, 0, None, handle);
             let eager = match handle {
-                SurfaceHandle::OpaqueFd => {
-                    device.new_exportable_buffer_of_length(on, 4096, 0, None)
-                }
+                SurfaceHandle::Opaque => device.new_exportable_buffer_of_length(on, 4096, 0, None),
                 SurfaceHandle::DmaBuf => {
                     device.new_dma_buf_buffer_of_length_padding_unobserved(on, 4096, 0, None)
                 }

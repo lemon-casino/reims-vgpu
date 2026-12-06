@@ -3,8 +3,9 @@
 //! `va_vpp.h`; VA-API 1.24.0).
 //! The test at the end checks every struct's size and offsets, every
 //! bit-field's position and every constant's value against those headers
-//! (and `drm_fourcc.h` for the DRM formats) with a C compiler. The
-//! functions are `super::libva`'s wrappers, which load libva at run time.
+//! (and, off Windows, which has no libdrm, `drm_fourcc.h` for the DRM
+//! formats) with a C compiler. The functions are `super::libva`'s wrappers,
+//! which load libva at run time.
 //!
 //! Names keep libva's spelling, so that each item can be found in the
 //! headers; struct fields are snake-cased.
@@ -118,6 +119,9 @@ pub(crate) const VASurfaceAttribMinHeight: VASurfaceAttribType = 4;
 pub(crate) const VASurfaceAttribMaxHeight: VASurfaceAttribType = 5;
 pub(crate) const VASurfaceAttribMemoryType: VASurfaceAttribType = 6;
 pub(crate) const VASurfaceAttribExternalBufferDescriptor: VASurfaceAttribType = 7;
+/// The log2 of the width's alignment in pixels in bits 0 to 3, of the
+/// height's in bits 4 to 7 (va.h, libva 2.21 and later).
+pub(crate) const VASurfaceAttribAlignmentSize: VASurfaceAttribType = 10;
 
 pub(crate) const VA_SURFACE_ATTRIB_SETTABLE: u32 = 0x2;
 
@@ -1275,17 +1279,27 @@ mod tests {
             VASurfaceAttribMaxHeight,
             VASurfaceAttribMemoryType,
             VASurfaceAttribExternalBufferDescriptor,
+            VASurfaceAttribAlignmentSize,
             VA_SURFACE_ATTRIB_SETTABLE,
             VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
             VA_EXPORT_SURFACE_READ_ONLY,
             VA_EXPORT_SURFACE_WRITE_ONLY,
             VA_EXPORT_SURFACE_SEPARATE_LAYERS,
-            VA_EXPORT_SURFACE_COMPOSED_LAYERS,
+            VA_EXPORT_SURFACE_COMPOSED_LAYERS
+        );
+        // libdrm's formats, from its `drm_fourcc.h`, which Windows has no libdrm to give: the C
+        // side leaves them out there too (`_WIN32`).
+        #[cfg(not(windows))]
+        constants!(
+            out,
             DRM_FORMAT_MOD_LINEAR,
             DRM_FORMAT_NV12,
             DRM_FORMAT_P010,
             DRM_FORMAT_XYUV8888,
-            DRM_FORMAT_Y210,
+            DRM_FORMAT_Y210
+        );
+        constants!(
+            out,
             VAGenericValueTypeInteger,
             VAGenericValueTypePointer,
             VAPictureParameterBufferType,
@@ -1302,7 +1316,8 @@ mod tests {
 
     /// Compiles `ffi_layout.c` against the installed libva headers and
     /// compares its output with this module's layout. `CC` picks the
-    /// compiler (`cc` by default).
+    /// compiler (`cc` by default). On Windows, which has no libdrm's
+    /// `drm_fourcc.h`, both sides leave the DRM formats out.
     #[test]
     #[ignore = "needs libva's headers and a C compiler: run on the test host"]
     fn layouts_match_libva_headers() -> Result<(), Box<dyn std::error::Error>> {

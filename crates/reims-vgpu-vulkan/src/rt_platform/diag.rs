@@ -4,9 +4,8 @@
 //!
 //! - **Gaps by kind.** Each refusal of rt's `Gap`, by the gap's kind, a draw's by its draw kind,
 //!   a linear plane pass's by its shape, an indirect command buffer's by its kind and a kernel's
-//!   stage input by its form (`StageIn-IndirectRegion`, `StageIn-DynamicStride`,
-//!   `StageIn-IndexedStepRate`) ([`refusal`]), which the counts line holds as one
-//!   `rt-refused-gap`.
+//!   stage input by its form (`StageIn-IndirectRegion`) ([`refusal`]),
+//!   which the counts line holds as one `rt-refused-gap`.
 //! - **Refusals by variant.** Each refusal rt answers (`Error::Refused`) and each of its limits
 //!   (`Error::Limit`), by its variant, `Refused-<variant>` and `Limit-<variant>` ([`refusal`]),
 //!   which the counts line holds as `rt-refused-metal` or `rt-refused-ours`, by the basis rt
@@ -135,6 +134,10 @@
 //!   total, in one line written on the rt platform. An index given back is taken again only once
 //!   every command buffer its device committed before the give-back has completed, by the
 //!   device's commit order, so none is taken while work committed before its release reads it.
+//! - **Plane imports' answers**, on Windows: the driver's answers to the import queries a
+//!   video plane's image over a Direct3D 11 texture rests on, and to the same of a Direct3D 12
+//!   resource, asked at the device's make, a line a plane format (`super::d3d11_surface`, "The
+//!   import's answers").
 //!
 //! Totals, numbers, formats, sizes and usages only: no name, label or byte of the guest's leaves
 //! the process, but through the switch below. A diagnostic, which the contract leaves free:
@@ -1058,7 +1061,7 @@ pub fn refusal(error: &rt::Error) {
 /// The kind [`refusal`] counts rt's `error` under: a gap's kind, a kernel's past the stage bound
 /// that no helper has compiled `StageUnfilled`, a draw's `Draw-<kind>`, an indirect command
 /// buffer's `IndirectCommandBuffers-<kind>`, a kernel's stage input's `StageIn-<kind>` (its form:
-/// a stage-in region read from a buffer, a dynamic stride, or an indexed step's rate), a refusal
+/// a stage-in region read from a buffer or a dynamic stride), a refusal
 /// of Metal's `Refused-<variant>`, a limit `Limit-<variant>`, and the translator's
 /// `Translation-<feature>`, the variant of the feature it refused, or of its error where it
 /// refused no feature (`Translation-InvalidInput`); `None` for any other error. Each is a
@@ -1100,7 +1103,7 @@ pub fn refusal_name(error: &rt::Error) -> Option<String> {
 
 /// The variant `debug` names, the `{:?}` of an enum's value: up to its first character that is not
 /// alphanumeric.
-fn variant(debug: &str) -> &str {
+pub(super) fn variant(debug: &str) -> &str {
     let end = debug.find(|c: char| !c.is_alphanumeric());
     &debug[..end.unwrap_or(debug.len())]
 }
@@ -1342,23 +1345,33 @@ pub struct Target {
     pub made: Arc<Made>,
 }
 
-/// The textures a render encoder bound, by stage (vertex, fragment) and slot.
+/// The textures a render encoder bound whose image a target of its pass renders, by stage (vertex,
+/// fragment) and slot: the only bound textures [`attachment_read`] reads, a slot of any other
+/// holding none. A bind of a texture of another image takes no hold of it.
 #[derive(Default)]
 pub struct Bound([Vec<Option<Arc<Made>>>; 2]);
 
 impl Bound {
-    /// Slot `slot` of stage `stage` (0 vertex, 1 fragment) holds `texture`.
-    pub fn set(&mut self, stage: usize, slot: u32, texture: Option<&RtObj<RtTexture>>) {
+    /// Slot `slot` of stage `stage` (0 vertex, 1 fragment) holds the texture `made` is, in a pass
+    /// of `targets`.
+    pub fn set(&mut self, stage: usize, slot: u32, made: Option<&Arc<Made>>, targets: &[Target]) {
+        let meets = made.filter(|made| targets.iter().any(|t| t.made.image == made.image));
         let (Some(slots), Ok(slot)) = (self.0.get_mut(stage), usize::try_from(slot)) else {
             return;
         };
-        if slot >= 256 {
-            return;
+        match meets {
+            Some(made) if slot < 256 => {
+                if slots.len() <= slot {
+                    slots.resize(slot + 1, None);
+                }
+                slots[slot] = Some(Arc::clone(made));
+            }
+            _ => {
+                if let Some(held) = slots.get_mut(slot) {
+                    *held = None;
+                }
+            }
         }
-        if slots.len() <= slot {
-            slots.resize(slot + 1, None);
-        }
-        slots[slot] = texture.map(|t| Arc::clone(t.made()));
     }
 }
 
@@ -1607,7 +1620,6 @@ struct ExportMakes {
 
 impl ExportMakes {
     /// Adds a make of `bytes` that took `nanos`.
-    #[cfg(any(unix, test))]
     fn add(&mut self, nanos: u64, bytes: u64) {
         self.count += 1;
         if nanos > 5_000_000 {
@@ -1630,7 +1642,6 @@ static EXPORT_MAKES: Mutex<ExportMakes> = Mutex::new(ExportMakes {
 
 /// Counts one of rt's `Device::new_exported_block` calls, of `bytes`, which took `nanos` (the
 /// module's docs).
-#[cfg(unix)]
 pub(super) fn exported_block_made(nanos: u64, bytes: u64) {
     EXPORT_MAKES.lock().add(nanos, bytes);
 }
@@ -2708,6 +2719,8 @@ pub fn write() {
             "reims-vgpu: rt-diag presenters: contexts {presenters:?}"
         );
     }
+    #[cfg(windows)]
+    super::d3d11_surface::write_import_answers(&mut out);
     if !out.is_empty() {
         say(&out);
     }
@@ -3069,31 +3082,17 @@ mod tests {
         refusal(&rt::Error::Unsupported(rt::Gap::Draw {
             kind: rt::DrawKind::AttachmentRead,
         }));
-        refusal(&rt::Error::Unsupported(rt::Gap::CubicSampler));
         refusal(&rt::Error::Unsupported(rt::Gap::IndirectCommandBuffers {
             kind: rt::IndirectCommandsKind::Tokens,
         }));
-        let forms = [
-            rt::StageInKind::IndirectRegion,
-            rt::StageInKind::DynamicStride,
-            rt::StageInKind::IndexedStepRate,
-        ];
         let stage_in = |kind| rt::Error::Unsupported(rt::Gap::StageIn { kind });
-        let named = forms.map(|kind| refusal_name(&stage_in(kind)).expect("a gap's name"));
-        assert_eq!(
-            named,
-            [
-                "StageIn-IndirectRegion",
-                "StageIn-DynamicStride",
-                "StageIn-IndexedStepRate"
-            ]
-        );
-        let before = named.clone().map(|name| gaps_named(&name));
+        let named = refusal_name(&stage_in(rt::StageInKind::IndirectRegion));
+        let named = named.expect("a gap's name");
+        assert_eq!(named, "StageIn-IndirectRegion");
+        let before = gaps_named(&named);
         refusal(&stage_in(rt::StageInKind::IndirectRegion));
         refusal(&stage_in(rt::StageInKind::IndirectRegion));
-        refusal(&stage_in(rt::StageInKind::IndexedStepRate));
-        let after = named.map(|name| gaps_named(&name));
-        assert_eq!(after, [before[0] + 2, before[1], before[2] + 1]);
+        assert_eq!(gaps_named(&named), before + 2);
         refusal(&rt::Error::Refused(rt::Refusal::BufferTooLong {
             length: 8,
             max: 4,
@@ -3115,7 +3114,6 @@ mod tests {
         refusal(&rt::Error::Quiesced);
         let gaps = GAPS.lock();
         assert!(gaps.get("Draw-AttachmentRead").is_some_and(|&n| n >= 1));
-        assert!(gaps.get("CubicSampler").is_some_and(|&n| n >= 1));
         assert!(
             gaps.get("IndirectCommandBuffers-Tokens")
                 .is_some_and(|&n| n >= 1)
@@ -3382,6 +3380,51 @@ mod tests {
         assert_eq!(counted.map(|(_, &n)| n), Some(2), "{:?}", fetches.keys());
     }
 
+    /// A render encoder's bound textures keep those whose image a target of its pass renders (the
+    /// target's own texture, a view of its image), the only ones an attachment read through a
+    /// texture reads, and take no hold of another: its bind, or nil's, empties the slot.
+    #[test]
+    fn bound_textures_keep_those_a_target_renders() {
+        let shape = Shape {
+            format: 80,
+            width: 4,
+            height: 4,
+            storage: 2,
+            usage: 0x5,
+        };
+        let rendered = Made::new(Call::Plain, &shape);
+        let view = Made::view(&rendered, 80, (0, 0));
+        let apart = Made::new(Call::Plain, &shape);
+        let targets = [Target {
+            point: Point::Color(0),
+            level: 0,
+            slice: 0,
+            texture_type: 2,
+            format: rt::PixelFormat::BGRA8Unorm,
+            samples: 1,
+            index: 0,
+            name: super::super::fault::Name::default(),
+            made: Arc::clone(&rendered),
+        }];
+        let held = |bound: &Bound, stage: usize, slot: usize| {
+            (bound.0[stage].get(slot)).and_then(|m| m.as_ref().map(|m| m.id))
+        };
+        let mut bound = Bound::default();
+        bound.set(1, 3, Some(&view), &targets);
+        assert_eq!(held(&bound, 1, 3), Some(view.id));
+        bound.set(1, 3, Some(&apart), &targets);
+        assert_eq!(held(&bound, 1, 3), None);
+        assert_eq!(Arc::strong_count(&apart), 1);
+        bound.set(0, 2, Some(&apart), &targets);
+        assert!(bound.0[0].is_empty());
+        bound.set(0, 2, Some(&rendered), &targets);
+        assert_eq!(held(&bound, 0, 2), Some(rendered.id));
+        bound.set(0, 2, None, &targets);
+        assert_eq!(held(&bound, 0, 2), None);
+        bound.set(1, 300, Some(&rendered), &targets);
+        assert_eq!(bound.0[1].len(), 4);
+    }
+
     /// Each sampler state made is counted, and one that clamps to its border colour in some
     /// direction by its border colour.
     #[test]
@@ -3526,7 +3569,7 @@ mod tests {
             },
         });
         let dispatch = rt::Error::Unsupported(rt::Gap::KernelInput {
-            kind: rt::KernelInputKind::PointerTranslation,
+            kind: rt::KernelInputKind::Slot,
         });
         let other = rt::Error::Refused(rt::Refusal::TextureBufferNotOverBuffer);
         let kept = [&translation, &draw, &dispatch, &other].map(air_kept_of);

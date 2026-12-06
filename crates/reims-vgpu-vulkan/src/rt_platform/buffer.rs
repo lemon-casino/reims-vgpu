@@ -66,7 +66,7 @@
 //! command buffers read the pages' bytes (measured on the M3 Max, the 5300M and the UHD 630,
 //! docs/graphics-kext/dgpu-oracle.md, Q38); Vulkan has no memory that drops writes, and rt no
 //! read-only import. So such pages are imported as a copy whose GPU writes are dropped, the pages
-//! written whole into it at each commit that uses it (`super::copied`, "Writes dropped"), never by
+//! written into it at each commit that uses it (`super::copied`, "Writes dropped"), never by
 //! their pointer or a dma-buf, which the GPU would write: a pages block's view its process maps
 //! read-only (`import_known`'s `access`), whose address the guest's buffers over the block are
 //! pinned in, and a buffer or heap of option bit 24 with no pin, over a copy of its own. Each such
@@ -145,12 +145,14 @@
 //! refuses their pointer) are
 //! imported as a copy (`super::copied`), as rt refused nothing: a Shared block of rt's own that
 //! holds their bytes, which no import makes, so a texture over a buffer in it lies in place where
-//! the device's linear image takes the texture, as over any Shared block of rt's. A buffer in the
-//! copy's block answers the pages as its `contents`, and a pinned buffer over the pages is a range
-//! of the block, as over a dma-buf's ([`KnownBlocks`]); such a pinned buffer holds the copy and
-//! syncs it as the copy's own buffer does, its GPU writes dropped where the copy's are. The copy
-//! is synced byte by byte: at each commit that uses it the bytes the CPU changed in the pages
-//! since they and the copy last agreed are written into the copy, and at each completion of a
+//! the device's linear image takes the texture, as over any Shared block of rt's; an image for
+//! views in place over one is refused (`RtObj::<RtBuffer>::new_texture_in_place_for_views`). A
+//! buffer in the copy's block answers the pages as its `contents`, and a pinned buffer over the
+//! pages is a range of the block, as over a dma-buf's ([`KnownBlocks`]); such a pinned buffer
+//! holds the copy and syncs it as the copy's own buffer does, its GPU writes dropped where the
+//! copy's are. The copy is synced byte by byte: at each commit that uses it the bytes the CPU
+//! changed in the pages since they and the copy last agreed are written into the copy, and at
+//! each completion of a
 //! command buffer whose uses of it can write it, before its completed handlers run or a waiter
 //! returns, the bytes the GPU changed in the copy are written into the pages where the CPU did not
 //! change them since, a byte both changed keeping the CPU's. A blit syncs only the byte ranges it
@@ -231,7 +233,6 @@ use crate::core::platform::Handle as _;
 use crate::core::platform::device::NoCopyDeallocator;
 use crate::core::platform::host_range::HostRange;
 use crate::core::platform::os::Clock as _;
-#[cfg(unix)]
 use crate::core::platform::resource::ExportedMemory;
 use crate::core::platform::resource::{Buffer, GpuResource, MemoryFor};
 use crate::core::platform::types::NsRange;
@@ -502,7 +503,6 @@ pub struct RtBuffer {
     deallocator: Option<Slot>,
     /// An exportable buffer's export (`super::export`): a deferred one's from its first use
     /// (`super::export`, "Deferred exports").
-    #[cfg(unix)]
     exported: OnceLock<super::export::Exported>,
     /// The copy of host pages it lies over (`super::copied`), which a command buffer that uses it
     /// syncs; `None` for any other.
@@ -521,7 +521,6 @@ struct Deferred {
     making: Mutex<()>,
     /// The export its memory takes as it is made, `None` for none (`super::export`, "Deferred
     /// exports").
-    #[cfg(unix)]
     export: Option<super::export::DeferredExport>,
 }
 
@@ -543,7 +542,6 @@ impl RtBuffer {
     /// the history.
     pub(super) fn fault_address(&self) -> Option<u64> {
         let made = self.rt.get()?;
-        #[cfg(unix)]
         if self.exported.get().is_some() {
             return None;
         }
@@ -557,10 +555,7 @@ impl RtBuffer {
     /// [`fault_address`](Self::fault_address) states.
     pub(super) fn exported_block(&self) -> Option<(u32, u64)> {
         let made = self.rt.get()?;
-        #[cfg(unix)]
         let exported = self.exported.get().is_some();
-        #[cfg(not(unix))]
-        let exported = false;
         exported.then(|| (made.block().get(), made.offset()))
     }
 
@@ -648,7 +643,6 @@ impl RtBuffer {
     /// A deferred buffer's memory, exported as its make named (`super::export`, "Deferred
     /// exports"), its export kept; `None` where it names none, or where rt refuses the export,
     /// counted, and the caller makes the memory as any deferred buffer's.
-    #[cfg(unix)]
     fn exported_memory(&self, deferred: &Deferred) -> Option<rt::Buffer> {
         let export = deferred.export.as_ref()?;
         let (made, exported) = export.memory(&self.device, deferred.length)?;
@@ -656,17 +650,10 @@ impl RtBuffer {
         Some(made)
     }
 
-    /// No buffer exports its memory off Unix.
-    #[cfg(not(unix))]
-    fn exported_memory(&self, _: &Deferred) -> Option<rt::Buffer> {
-        None
-    }
-
     /// Its length as an export of its memory names it, the memory made first where it is a
     /// deferred buffer's not made yet: an export is a use of it (`super::export`, "Deferred
     /// exports"). `Err` where it was not made exportable, its memory left as it is, or where rt
     /// refuses the memory.
-    #[cfg(unix)]
     fn exported_length(&self) -> Result<u64, String> {
         let exports = (self.exported.get()).is_some()
             || (self.deferred.as_ref()).is_some_and(|d| d.export.is_some());
@@ -1151,7 +1138,6 @@ pub fn deferred_of_length(
     let deferred = Deferred {
         length,
         making: Mutex::new(()),
-        #[cfg(unix)]
         export: None,
     };
     deferred_as(device, sel, raw, deferred)
@@ -1160,7 +1146,6 @@ pub fn deferred_of_length(
 /// [`deferred_of_length`]'s buffer whose memory takes `export` as it is made (`super::export`,
 /// "Deferred exports"); where it would not be deferred, the exportable buffer `export` names,
 /// made at once.
-#[cfg(unix)]
 pub(super) fn deferred_exportable(
     device: &RtObj<RtDevice>,
     sel: &'static str,
@@ -1191,7 +1176,6 @@ fn deferred_as(
         Err(why) => return refused_metal(sel, &why),
     };
     if o.storage != Storage::Private || length == 0 || length > rt::MAX_BUFFER_LENGTH {
-        #[cfg(unix)]
         if let Some(export) = &deferred.export {
             return export.exportable(device, length, raw);
         }
@@ -1208,7 +1192,6 @@ fn deferred_as(
         purgeable: texture::purgeable_state(),
         in_heap: false,
         deallocator: None,
-        #[cfg(unix)]
         exported: OnceLock::new(),
         copied: None,
     }))
@@ -1362,7 +1345,6 @@ pub(super) fn buffer_of(
         purgeable: texture::purgeable_state(),
         in_heap,
         deallocator,
-        #[cfg(unix)]
         exported: OnceLock::new(),
         copied,
     })
@@ -1370,7 +1352,6 @@ pub(super) fn buffer_of(
 
 /// The handle of an exportable buffer (`super::export`), of rt's buffer `rt` answering `options`,
 /// keeping `exported`.
-#[cfg(unix)]
 pub(super) fn with_export(
     device: &RtObj<RtDevice>,
     rt: rt::Buffer,
@@ -1393,7 +1374,6 @@ pub(super) fn with_export(
 
 /// The options a buffer of the raw options `raw` answers, where they are Private ones Metal takes
 /// for a buffer the device makes; `None` otherwise.
-#[cfg(unix)]
 pub(super) fn private_options(raw: u64) -> Option<u64> {
     let o = options(raw, false).ok()?;
     (o.storage == Storage::Private).then_some(o.answered)
@@ -2735,11 +2715,64 @@ fn over_cause_why(cause: rt::OverCause) -> &'static str {
         rt::OverCause::RenderReach => "render-reach",
         rt::OverCause::Alignment => "alignment",
         rt::OverCause::ImageMemory => "image-memory",
+        rt::OverCause::ViewStorage => "view-storage",
         _ => "other-cause",
     }
 }
 
+/// What a make of a texture in place over host memory's import on a device of one memory runs
+/// around the span in which it copies the bytes under the texture out and back (rt's
+/// `RestoreFence`): `before` once the make has waited for the GPU work submitted before it, whose
+/// refusal makes nothing in place (and runs no `after`); `after` once the bytes are back, on every
+/// exit of the make once `before` agreed; both on the make's own thread.
+pub use rt::RestoreFence;
+
+/// The whys ([`over_cause_why`]) of rt's causes of a texture over a buffer that is not in place
+/// which come from the device's queries of the descriptor alone (pixel format, usage and size) and
+/// the kind of memory the buffer's bytes lie in: each holds for every buffer of that kind at every
+/// place, so a caller may keep it per descriptor and kind of memory and import no further buffer
+/// to ask (rt's `Buffer::texture_copy_cause`). Its other causes (spilled, pitch, alignment,
+/// render-reach, image-memory) depend on the buffer and its place.
+const KIND_ONLY_WHYS: [&str; 8] = [
+    "host-memory",
+    "dma-buf",
+    "dma-bufs",
+    "dedicated",
+    "surface",
+    "linear",
+    "linear-features",
+    "view-storage",
+];
+
+/// The kind of memory every import of the host's pages lies in where rt takes it, known before
+/// the import ([`import_pages`]): off Linux, the pages' pointer (rt's `import_host_memory`), named
+/// `host-memory`, as an in-place refusal's kind is ([`RtObj::<RtBuffer>::kind_only_memory`]).
+/// `None` on Linux, where each import's way is chosen at it: a dma-buf, several, or the pointer
+/// ("Dma-bufs of the pages"). A pointer rt refuses is imported as a copy, a block of rt's own,
+/// whose kind is `own`.
+pub fn pages_memory_kind() -> Option<&'static str> {
+    (!cfg!(target_os = "linux")).then_some("host-memory")
+}
+
 impl RtObj<RtBuffer> {
+    /// The kind of memory this buffer's bytes lie in, as [`pages_memory_kind`] names it, where
+    /// `why`, its refusal of a texture in place ([`Self::new_texture_in_place_for_views`]), is one
+    /// of rt's causes that hold for every buffer of that kind ([`KIND_ONLY_WHYS`]): `own` in a
+    /// copy of the host's pages, a block of rt's own (`super::copied`), else the pages' pointer's
+    /// kind where the platform imports every one so. `None` for any other why, where the kind is
+    /// chosen at each import (Linux), or where rt holds no buffer yet.
+    pub fn kind_only_memory(&self, why: &'static str) -> Option<&'static str> {
+        if !KIND_ONLY_WHYS.contains(&why) {
+            return None;
+        }
+        let pointer = pages_memory_kind()?;
+        let made = self.rt.get()?;
+        Some(match super::copied::of(made.block()) {
+            Some(_) => "own",
+            None => pointer,
+        })
+    }
+
     /// The texture `sel` makes of `descriptor` over the buffer's bytes from `offset`, rows
     /// `bytes_per_row` apart (`super::texture::make_over`), which keeps what bytes of the buffer
     /// it lies over (`RtTexture::over`), and its diagnostics where it lies in the buffer
@@ -2793,21 +2826,36 @@ impl RtObj<RtBuffer> {
     /// no texture made and no copy counted, where rt would make the counted copy, its why the
     /// copies' cause ([`over_cause_why`]); refused as "recording" while the process records,
     /// whose stream holds no such make, and as "refused" where rt refuses it otherwise, counted
-    /// as rt's refusals are. Shaders reach it through its views alone, each at the guest's index:
-    /// it is never bound to a slot itself, as no guest texture is the image, only its views.
+    /// as rt's refusals are. Refused as "copied", with nothing asked of rt, where the buffer lies
+    /// in a copy of the host's pages (the module's docs, "A copy at the refusal point"): a command
+    /// buffer syncs a copy with its pages only through the objects it uses that name the copy
+    /// from their make (`super::copied`'s `Used`), and a view a retarget moves onto the image
+    /// from another (`super::texture`'s docs, "Retargets") names what it was made over, so the
+    /// pages would miss the GPU's writes through such a view, and the view the CPU's writes to
+    /// the pages. Shaders reach it through its views alone, each at the guest's index: it is
+    /// never bound to a slot itself, as no guest texture is the image, only its views. A make
+    /// that copies the bytes under it out and back runs `fence` around that span
+    /// ([`RestoreFence`]), and is refused with the fence's why where `before` refuses.
     pub fn new_texture_in_place_for_views(
         &self,
         desc: &TextureDesc,
         offset: u64,
         bytes_per_row: u64,
+        fence: &mut dyn RestoreFence,
     ) -> Result<RtObj<RtTexture>, &'static str> {
         if crate::recorder::on() {
             return Err("recording");
         }
+        if self.copied.is_some() {
+            return Err("copied");
+        }
         let sel = "newTextureWithDescriptor:offset:bytesPerRow:";
         let d = rt_texture_descriptor(desc).map_err(|_| "descriptor")?;
         let made = self.made(Some(MemoryFor::Texture)).ok_or("memory")?;
-        let answer = made.new_texture_in_place(&d, None, offset, bytes_per_row);
+        let answer = made.new_texture_in_place_fenced(&d, None, offset, bytes_per_row, fence);
+        if let Err(rt::Error::Refused(rt::Refusal::RestoreFenceRefused { reason })) = &answer {
+            return Err(*reason);
+        }
         if let Err(rt::Error::Refused(rt::Refusal::TextureNotInPlace { cause })) = &answer {
             return Err(over_cause_why(*cause));
         }
@@ -3052,20 +3100,18 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
         recorded_answer
     }
 
-    /// An exportable buffer's memory as a new opaque fd (`super::export`), a deferred one's made
-    /// first where it is not yet (`super::export`, "Deferred exports"); `Err` for any other, and
-    /// where rt refused the memory or its export.
-    #[cfg(unix)]
+    /// An exportable buffer's memory as a new opaque handle (`super::export`), a deferred one's
+    /// made first where it is not yet (`super::export`, "Deferred exports"); `Err` for any other,
+    /// and where rt refused the memory or its export.
     fn export_memory(&self) -> Result<ExportedMemory, String> {
         let length = self.exported_length()?;
         let exported = (self.exported.get()).ok_or("the buffer was not made exportable")?;
-        exported.export(rt::ExportHandle::OpaqueFd, length)
+        exported.export(super::export::opaque_handle(), length)
     }
 
     /// A dma-buf buffer's memory as a new dma-buf (`super::export`), a deferred one's made first
     /// where it is not yet (`super::export`, "Deferred exports"); `Err` for any other, and where
     /// rt refused the memory or its export.
-    #[cfg(unix)]
     fn export_dma_buf(&self) -> Result<ExportedMemory, String> {
         let length = self.exported_length()?;
         let exported = (self.exported.get()).ok_or("the buffer was not made exportable")?;
@@ -3074,7 +3120,6 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
 
     /// rt's acquire of what another API wrote into an exportable buffer's block
     /// (`super::export`, "The acquire"); `Err` for any other buffer, which no other API writes.
-    #[cfg(unix)]
     fn external_write_done(&self) -> Result<(), String> {
         let recorded_call = crate::recorder::rec_call!(crate::recorder::EXTERNAL_WRITE_DONE, self);
         let recorded_answer = crate::recorder::run(|| -> Result<(), String> {
@@ -4549,6 +4594,8 @@ mod tests {
         use crate::core::num::ToUsize as _;
         use crate::core::platform::os::vm::HostVm as _;
 
+        // As a process starts, whatever the tests before it in the process set.
+        let _fresh = crate::os::FreshImports::hold();
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         let on = OnFault::Return;
@@ -4780,6 +4827,8 @@ mod tests {
         use crate::core::num::ToUsize as _;
         use crate::core::platform::os::vm::HostVm as _;
 
+        // As a process starts, whatever the tests before it in the process set.
+        let _fresh = crate::os::FreshImports::hold();
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         let on = OnFault::Return;
@@ -4933,6 +4982,8 @@ mod tests {
         use crate::core::num::ToUsize as _;
         use crate::core::platform::os::vm::HostVm as _;
 
+        // As a process starts, whatever the tests before it in the process set.
+        let _fresh = crate::os::FreshImports::hold();
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         let on = OnFault::Return;
@@ -5004,6 +5055,8 @@ mod tests {
         use crate::core::num::ToUsize as _;
         use crate::core::platform::os::vm::HostVm as _;
 
+        // As a process starts, whatever the tests before it in the process set.
+        let _fresh = crate::os::FreshImports::hold();
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         let on = OnFault::Return;
@@ -5085,6 +5138,8 @@ mod tests {
         use crate::core::num::ToUsize as _;
         use crate::core::platform::os::vm::HostVm as _;
 
+        // As a process starts, whatever the tests before it in the process set.
+        let _fresh = crate::os::FreshImports::hold();
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         let on = OnFault::Return;
@@ -5164,6 +5219,8 @@ mod tests {
         use crate::core::num::ToUsize as _;
         use crate::core::platform::os::vm::HostVm as _;
 
+        // As a process starts, whatever the tests before it in the process set.
+        let _fresh = crate::os::FreshImports::hold();
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         let on = OnFault::Return;
@@ -5359,7 +5416,8 @@ mod tests {
     /// and not as one whose writes reach its bytes. A blit's fill and copy into it complete, and
     /// once their command buffer completed the pages hold the CPU's bytes alone, as after
     /// Metal's; a later command buffer reads those, a CPU write made before its commit among them,
-    /// as each commit that uses the copy writes the whole of the pages into it, counted.
+    /// as the first commit that uses the copy after a command buffer that can write it writes
+    /// the whole of the pages into it, counted.
     /// A render pass that stores into a texture over it completes with its store dropped too,
     /// counted at the pass, as the 5300M and the UHD 630 answer.
     #[test]
@@ -6089,6 +6147,53 @@ mod tests {
             "nothing merged back"
         );
         assert_eq!(read(c.copy, 256), [0x22; 256]);
+    }
+
+    /// On the GPU the test holds: an image for views in place over a buffer that lies in a copy of
+    /// the host's pages whose GPU writes reach them (the import's floor where rt takes neither
+    /// their pointer nor a dma-buf of theirs) is refused as "copied", with no texture made: its
+    /// views, and those a retarget moves onto it, would name no copy, so the command buffers that
+    /// use them would sync none, and the pages would miss the GPU's writes through them and they
+    /// the CPU's (`RtObj::<RtBuffer>::new_texture_in_place_for_views`). An IOSurface's shape then
+    /// takes an image of its own, as for any refusal (reims-vgpu's `surface_cache::shapes`, "In
+    /// place").
+    #[test]
+    fn an_image_for_views_over_a_merging_copy_is_refused_on_vulkan() {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let c = over_a_copy(&device, false);
+        assert!(!c.drops, "a copy whose GPU writes reach the pages");
+        let align = device
+            .rt()
+            .minimum_linear_texture_alignment(rt::PixelFormat::BGRA8Unorm);
+        let pitch = (4 * 64_u64).next_multiple_of(align.expect("BGRA8Unorm's alignment"));
+        let desc = TextureDesc {
+            pixel_format: 80,
+            width: 64,
+            height: 2,
+            usage: 0x1,
+            ..TextureDesc::default()
+        };
+        let mut fence = Unasked;
+        let made = (c.buffer).new_texture_in_place_for_views(&desc, 0, pitch, &mut fence);
+        assert_eq!(
+            made.err(),
+            Some("copied"),
+            "no image in place over the copy"
+        );
+    }
+
+    /// A fence no make reaches: each of its calls fails the test.
+    struct Unasked;
+
+    impl RestoreFence for Unasked {
+        fn before(&mut self) -> Result<(), &'static str> {
+            panic!("nothing asked of rt over a copy");
+        }
+
+        fn after(&mut self) {
+            panic!("nothing asked of rt over a copy");
+        }
     }
 
     /// On the GPU the test holds: the completed handlers of a command buffer whose use of a copy

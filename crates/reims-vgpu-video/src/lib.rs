@@ -11,15 +11,18 @@
 //!   with its libraries loaded at run time: Linux's, and `vaapi` Windows's too, over Mesa's
 //!   VA-on-D3D12 driver.
 //! - `videotoolbox` is VideoToolbox's hardware decoders on a Mac host, through its public C API.
+//! - [`video_delay`] is the test-only delays at named points of the arms and the sessions, which
+//!   tests and the `testkit` feature build, and no other build.
 
 pub mod codec;
 pub mod core;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod nvidia;
 pub mod paravirt;
 #[cfg(all(test, target_os = "linux"))]
 mod probes;
 #[cfg(any(target_os = "linux", windows))]
 pub mod vaapi;
+pub mod video_delay;
 #[cfg(target_os = "macos")]
 pub mod videotoolbox;

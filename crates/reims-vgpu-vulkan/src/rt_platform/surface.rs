@@ -14,8 +14,8 @@
 //! rt's submissions copy into and back: in once a change of the block's bytes (its acquire
 //! among them), for the next submission that uses the texture, and not for one that only reads
 //! it again. Each make is counted by its form
-//! ([`SURFACES_IN_PLACE_CODE`], [`SURFACES_COPIED_CODE`]); the process's first copy form writes a
-//! line naming rt's reason and the spec.
+//! ([`SURFACES_IN_PLACE_CODE`], [`SURFACES_COPIED_CODE`]); the first copy form of each reason
+//! writes a line naming it and the spec (docs/conventions.md).
 //!
 //! **Each export a new fd.** rt gives one fd of the memory as it makes the surface, which the
 //! surface keeps; each export answers a duplicate of it (`dup`), the caller's own, as an import
@@ -36,12 +36,14 @@
 //! `release` as its memory's last reference goes.
 //!
 //! **Refusals.** Where rt makes no surface the call answers `None`, counted
-//! ([`SURFACE_REFUSED_CODE`]), the process's first with a line naming rt's error and the spec,
-//! and the caller keeps the planes in images of its own.
+//! ([`SURFACE_REFUSED_CODE`]), the first of each kind of rt's error with a line naming it and the
+//! spec (docs/conventions.md), and the caller keeps the planes in images of its own.
 
-use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::fd::OwnedFd as NativeHandle;
+#[cfg(windows)]
+use std::os::windows::io::OwnedHandle as NativeHandle;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use metal2vulkan_runtime as rt;
 
@@ -53,6 +55,7 @@ use crate::core::platform::values::TextureDesc;
 
 use super::descriptor::rt_texture_descriptor;
 use super::device::RtDevice;
+use super::unbuilt::classed;
 use super::{RtObj, RtPlatform, texture};
 
 /// The log target of the surfaces' lines.
@@ -73,19 +76,13 @@ const TEXTURE_TYPE_2D: u64 = 2;
 /// `MTLResourceStorageModePrivate`, in `MTLResourceOptions`: the planes' storage.
 const STORAGE_PRIVATE: u64 = 2 << 4;
 
-/// Whether the process refused a surface yet.
-static REFUSED_SAID: AtomicBool = AtomicBool::new(false);
-
-/// Whether the process made a surface in the copy form yet.
-static COPIED_SAID: AtomicBool = AtomicBool::new(false);
-
 /// What an exported surface keeps of its export (the module's docs).
 struct RtSurfaceMemory {
     /// rt's surface, which holds the planes' memory.
     surface: rt::Surface,
-    /// rt's fd of the memory, which each export duplicates.
-    fd: OwnedFd,
-    /// The kind of `fd`.
+    /// rt's handle of the memory, which each export duplicates.
+    native: NativeHandle,
+    /// The kind of `native`.
     handle: SurfaceHandle,
     /// The allocation's bytes, which an import names.
     size: u64,
@@ -98,7 +95,7 @@ struct RtSurfaceMemory {
 /// rt's handle of `handle`'s kind.
 fn rt_handle(handle: SurfaceHandle) -> rt::ExportHandle {
     match handle {
-        SurfaceHandle::OpaqueFd => rt::ExportHandle::OpaqueFd,
+        SurfaceHandle::Opaque => super::export::opaque_handle(),
         SurfaceHandle::DmaBuf => rt::ExportHandle::DmaBuf,
     }
 }
@@ -117,19 +114,36 @@ fn plane_texture(desc: &SurfaceDesc<'_>, plane: usize) -> Option<TextureDesc> {
     })
 }
 
-/// Counts rt's refusal `why` of the surface `desc` ([`SURFACE_REFUSED_CODE`]); the process's
-/// first writes its line.
+/// Counts rt's refusal `why` of the surface `desc` ([`SURFACE_REFUSED_CODE`]); the first of each
+/// kind of `why` writes its line, the rest at debug (docs/conventions.md).
 fn refused(desc: &SurfaceDesc<'_>, why: &dyn std::fmt::Display) {
     crate::answer::count_kind(SURFACE_REFUSED_CODE);
-    if !REFUSED_SAID.swap(true, Ordering::Relaxed) {
-        log::warn!(
-            target: TARGET,
-            kind:% = SURFACE_REFUSED_CODE;
-            "an exported surface of {desc:?}: metal2vulkan-runtime makes none ({why}); its planes \
-             stay in images of their own, and the host's video lands its pictures another way \
-             ({SURFACE_REFUSED_CODE}), counted from here"
-        );
-    }
+    log::warn!(
+        target: TARGET,
+        kind:% = why;
+        "an exported surface of {desc:?}: metal2vulkan-runtime makes none ({why}); its planes \
+         stay in images of their own, and the host's video lands its pictures another way \
+         ({SURFACE_REFUSED_CODE}), counted from here"
+    );
+}
+
+/// Counts rt's refusal `error` of the surface `desc` as [`refused`] does, the error said with its
+/// class first, which is then its line's kind ([`classed`]): two errors of one class that differ
+/// by a value are one kind.
+fn refused_by_rt(desc: &SurfaceDesc<'_>, error: &rt::Error) {
+    refused(desc, &classed(error));
+}
+
+/// Counts the surface `desc` rt made in the copy form for `reason` ([`SURFACES_COPIED_CODE`]);
+/// the first of each reason writes its line, the rest at debug (docs/conventions.md).
+fn copied(desc: &SurfaceDesc<'_>, reason: rt::SurfaceCopy) {
+    crate::answer::count_kind(SURFACES_COPIED_CODE);
+    log::warn!(
+        target: TARGET,
+        kind:? = reason;
+        "an exported surface of {desc:?}: metal2vulkan-runtime made it in the copy form \
+         ({reason:?}), its planes copied into and back ({SURFACES_COPIED_CODE}), counted from here"
+    );
 }
 
 /// The exported surface `desc` names on `device` (the module's docs); `None` where rt makes none,
@@ -196,7 +210,7 @@ fn surface_memory(
     let (surface, export) = match device.rt().new_exported_surface(&spec) {
         Ok(made) => made,
         Err(error) => {
-            refused(desc, &error);
+            refused_by_rt(desc, &error);
             return None;
         }
     };
@@ -206,16 +220,7 @@ fn surface_memory(
             true
         }
         rt::SurfaceForm::Copy(reason) => {
-            crate::answer::count_kind(SURFACES_COPIED_CODE);
-            if !COPIED_SAID.swap(true, Ordering::Relaxed) {
-                log::warn!(
-                    target: TARGET,
-                    kind:% = SURFACES_COPIED_CODE;
-                    "an exported surface of {desc:?}: metal2vulkan-runtime made it in the copy \
-                     form ({reason:?}), its planes copied into and back ({SURFACES_COPIED_CODE}), \
-                     counted from here"
-                );
-            }
+            copied(desc, reason);
             false
         }
     };
@@ -227,7 +232,7 @@ fn surface_memory(
         .collect();
     Some(RtObj::new(RtSurfaceMemory {
         surface,
-        fd: export.export.handle,
+        native: export.export.handle,
         handle: desc.handle,
         size: export.export.size,
         in_place,
@@ -245,15 +250,18 @@ impl SurfaceMemory for RtObj<RtSurfaceMemory> {
         let recorded_call = crate::recorder::rec_call!(crate::recorder::EXPORT_SURFACE, self);
         let recorded_answer = crate::recorder::run(|| -> Result<ExportedMemory, String> {
             (self.surface.wait_until_ready())
-                .map_err(|error| format!("the surface's ready wait: {error}"))?;
-            let fd = (self.fd.try_clone())
-                .map_err(|error| format!("a new fd of the surface: {error}"))?;
+                .map_err(|error| format!("the surface's ready wait: {}", classed(&error)))?;
+            let native = (self.native.try_clone())
+                .map_err(|error| format!("a new handle of the surface: {error}"))?;
             Ok(ExportedMemory {
-                fd,
+                #[cfg(unix)]
+                fd: native,
+                #[cfg(windows)]
+                handle: native,
                 allocation_size: self.size,
                 offset: 0,
                 length: self.size,
-                dedicated: !(self.in_place && self.handle == SurfaceHandle::OpaqueFd),
+                dedicated: !(self.in_place && self.handle == SurfaceHandle::Opaque),
             })
         });
         crate::recorder::rec_done!(recorded_call, recorded_answer);
@@ -301,6 +309,80 @@ mod tests {
             .map_or(0, |(_, n)| n)
     }
 
+    /// Each refused surface and each made in the copy form is counted by its code, and the first
+    /// of each kind of rt's why, or of each reason, is logged at WARN, the rest at debug
+    /// (docs/conventions.md): two whys of two kinds twice each, and two reasons twice each, make
+    /// two lines of each.
+    #[test]
+    fn each_refusal_and_copy_form_is_counted_and_logged_once_a_kind() {
+        use crate::core::logging;
+        use crate::core::sync::Mutex;
+
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&lines);
+        assert!(logging::set_hook(
+            log::LevelFilter::Warn,
+            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
+        ));
+        let before = [SURFACE_REFUSED_CODE, SURFACES_COPIED_CODE].map(counted);
+        let desc = SurfaceDesc {
+            handle: SurfaceHandle::DmaBuf,
+            pitch_multiple: 1,
+            start_multiple: 1,
+            planes: &[],
+        };
+        for _ in 0..2 {
+            refused(&desc, &"no memory type holds the planes");
+            refused(&desc, &"the device answers no dma-buf export");
+            copied(&desc, rt::SurfaceCopy::NoModifier);
+            copied(&desc, rt::SurfaceCopy::MemoryType);
+        }
+        logging::clear_hook();
+        let after = [SURFACE_REFUSED_CODE, SURFACES_COPIED_CODE].map(counted);
+        assert_eq!([after[0] - before[0], after[1] - before[1]], [4, 4]);
+        let lines = lines.lock().clone();
+        let said = |what: &str| (lines.iter()).filter(|line| line.contains(what)).count();
+        let refusals = said("metal2vulkan-runtime makes none (");
+        let copies = said("metal2vulkan-runtime made it in the copy form (");
+        assert_eq!((refusals, copies), (2, 2), "{lines:?}");
+    }
+
+    /// rt's refusals of one class that differ by a value, a pixel format, are one kind: the
+    /// first logged at WARN, the next at debug, both counted
+    #[test]
+    fn rt_s_refusals_of_one_class_are_one_kind() {
+        use crate::core::logging;
+        use crate::core::sync::Mutex;
+
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&lines);
+        assert!(logging::set_hook(
+            log::LevelFilter::Warn,
+            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
+        ));
+        let before = counted(SURFACE_REFUSED_CODE);
+        let desc = SurfaceDesc {
+            handle: SurfaceHandle::DmaBuf,
+            pitch_multiple: 1,
+            start_multiple: 1,
+            planes: &[],
+        };
+        let format = |pixel_format| rt::Error::Unsupported(rt::Gap::TextureFormat { pixel_format });
+        refused_by_rt(&desc, &format(rt::PixelFormat::BGRA8Unorm));
+        refused_by_rt(&desc, &format(rt::PixelFormat::Depth32Float));
+        logging::clear_hook();
+        assert_eq!(counted(SURFACE_REFUSED_CODE) - before, 2);
+        let lines = lines.lock().clone();
+        let said: Vec<_> = (lines.iter())
+            .filter(|line| line.contains("metal2vulkan-runtime makes none ("))
+            .collect();
+        assert_eq!(said.len(), 1, "{lines:?}");
+        assert!(
+            said[0].contains("(TextureFormat; no texture of BGRA8Unorm "),
+            "{said:?}"
+        );
+    }
+
     /// A 4:2:0 picture's two planes of `formats` (luma's, then chroma's at half its size each
     /// way), sampled, rendered and viewed in another format, each with the room below its rows
     /// the IOSurface device caches ask (a multiple of 64 luma rows, 32 chroma).
@@ -329,7 +411,7 @@ mod tests {
     ) -> Option<RtObj<crate::rt_platform::RtBuffer>> {
         let on = OnFault::Return;
         let made = match handle {
-            SurfaceHandle::OpaqueFd => device.new_exportable_buffer_of_length(on, 4096, 0x20, None),
+            SurfaceHandle::Opaque => device.new_exportable_buffer_of_length(on, 4096, 0x20, None),
             SurfaceHandle::DmaBuf => {
                 device.new_dma_buf_buffer_of_length_padding_unobserved(on, 4096, 0x20, None)
             }
@@ -352,9 +434,20 @@ mod tests {
     /// handle's in an exported block of its own (the buffer form, as a video cache's buffer is)
     /// count its block at its make: the count rises by 1 once the buffer's address is taken. A
     /// handle the device exports no buffer as is refused, counted, and answers `None`.
+    #[cfg(unix)]
+    fn raw_handle(exported: &ExportedMemory) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd as _;
+        exported.fd.as_raw_fd()
+    }
+
+    #[cfg(windows)]
+    fn raw_handle(exported: &ExportedMemory) -> std::os::windows::io::RawHandle {
+        use std::os::windows::io::AsRawHandle as _;
+        exported.handle.as_raw_handle()
+    }
+
     #[test]
     fn exported_surfaces_on_vulkan() {
-        use std::os::fd::AsRawFd as _;
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         // NV12 (R8Unorm, RG8Unorm; views R8Uint, RG8Uint) and P010 (R16Unorm, RG16Unorm; views
@@ -364,8 +457,8 @@ mod tests {
             ([20, 60], [23, 63], 3840, 2160, 2),
         ];
         let asks = [
-            (SurfaceHandle::OpaqueFd, 256),
-            (SurfaceHandle::OpaqueFd, 1),
+            (SurfaceHandle::Opaque, 256),
+            (SurfaceHandle::Opaque, 1),
             (SurfaceHandle::DmaBuf, 256),
         ];
         let addressed = || device.rt().counters().metrics().exported_blocks_addressed;
@@ -446,10 +539,10 @@ mod tests {
                 assert!(layout[1].offset >= rows[0] * pitch && layout[1].offset % 256 == 0);
                 let first = memory.export().expect("an export");
                 let second = memory.export().expect("another");
-                assert_ne!(first.fd.as_raw_fd(), second.fd.as_raw_fd());
+                assert_ne!(raw_handle(&first), raw_handle(&second));
                 assert_eq!((first.offset, first.length), (0, first.allocation_size));
                 assert!(first.allocation_size >= layout[1].offset + rows[1] * pitch);
-                let opaque_in_place = memory.in_place() && handle == SurfaceHandle::OpaqueFd;
+                let opaque_in_place = memory.in_place() && handle == SurfaceHandle::Opaque;
                 assert_eq!(first.dedicated, !opaque_in_place);
                 assert_eq!(memory.external_writes_done(), Ok(()));
                 if memory.in_place() {

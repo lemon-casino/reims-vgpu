@@ -13,7 +13,8 @@ $programs = @('bin/reims-ctl.exe', 'bin/reims-util.exe', 'qemu/bin/qemu-system-x
 
 # Omit only the paths tested with the x64 launcher. Keep new upstream files,
 # in particular dynamically loaded video drivers, ROMs, and license notices.
-$tools = @('bin/qemu-system-x86_64w.exe', 'bin/elf2dmp.exe', 'bin/qemu-edid.exe',
+$tools = @('bin/qemu-system-x86_64w.exe', 'bin/qemu-system-aarch64.exe', 'bin/qemu-system-aarch64w.exe',
+           'bin/elf2dmp.exe', 'bin/qemu-edid.exe',
            'bin/qemu-io.exe', 'bin/qemu-nbd.exe', 'bin/qemu-storage-daemon.exe')
 foreach ($file in Get-ChildItem -LiteralPath $QemuDir -Recurse -Force -File) {
     $rel = [IO.Path]::GetRelativePath($QemuDir, $file.FullName).Replace('\', '/')

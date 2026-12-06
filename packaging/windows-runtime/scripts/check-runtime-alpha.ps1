@@ -26,7 +26,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$Zstd,
     [string[]]$AppliedPatches = @(),
-    [string]$RequiredCapability = '',
+    [string[]]$RequiredCapability = @(),
     [string]$RequiredSuspendCompatID = '',
     [string]$RequiredPackagingCommit = '',
     [switch]$RequireSlim,
@@ -37,6 +37,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $AppliedPatches = @($AppliedPatches | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$RequiredCapability = @($RequiredCapability | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
 $names = @{
     runtime = "reims-runtime-win-x64-$Commit.tar.zst"
@@ -87,7 +88,9 @@ try {
     if ($m.commit -ne $Commit) { throw "manifest commit is $($m.commit), expected $Commit" }
     if ($m.channel -ne $ExpectChannel) { throw "manifest channel is $($m.channel), expected $ExpectChannel" }
     if ($m.source_package -ne $names.source) { throw "manifest source_package is $($m.source_package), expected $($names.source)" }
-    if ($RequiredCapability -and $RequiredCapability -notin $m.capabilities) { throw "manifest lacks capability $RequiredCapability" }
+    foreach ($cap in $RequiredCapability) {
+        if ($cap -notin $m.capabilities) { throw "manifest lacks capability $cap" }
+    }
     if ($RequiredSuspendCompatID -and ($m.suspend_compat_id -cne $RequiredSuspendCompatID -or
         $Commit -cnotmatch ('^' + [regex]::Escape($RequiredSuspendCompatID) + '(?:-p[1-9][0-9]*)?$'))) {
         throw "manifest suspend_compat_id is $($m.suspend_compat_id), expected $RequiredSuspendCompatID for $Commit"
@@ -147,6 +150,12 @@ try {
             foreach ($exe in 'reims-ctl.exe','reims-util.exe') {
                 & (Join-Path $root "bin/$exe") --version
                 if ($LASTEXITCODE) { throw "$exe --version failed ($LASTEXITCODE)" }
+            }
+            if ('win32-native-aio' -in $RequiredCapability) {
+                $setHelp = (& (Join-Path $root 'bin/reims-ctl.exe') set --help | Out-String)
+                if ($LASTEXITCODE -or $setHelp -notmatch '--disk-cache') {
+                    throw "reims-ctl set --help does not advertise --disk-cache"
+                }
             }
             $disk = Join-Path $work 'test.qcow2'
             & $img create -f qcow2 $disk 32M

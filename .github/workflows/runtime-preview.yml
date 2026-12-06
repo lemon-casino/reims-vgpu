@@ -106,14 +106,14 @@ jobs:
           msystem: CLANG64
           update: true
           install: >-
-            git zstd tar diffutils make mingw-w64-clang-x86_64-toolchain
+            git curl zstd tar diffutils make mingw-w64-clang-x86_64-toolchain
             mingw-w64-clang-x86_64-cmake mingw-w64-clang-x86_64-meson
             mingw-w64-clang-x86_64-ninja mingw-w64-clang-x86_64-pkgconf
             mingw-w64-clang-x86_64-glib2 mingw-w64-clang-x86_64-pixman
             mingw-w64-clang-x86_64-gtk3 mingw-w64-clang-x86_64-libslirp
             mingw-w64-clang-x86_64-libusb mingw-w64-clang-x86_64-usbredir
             mingw-w64-clang-x86_64-gnutls mingw-w64-clang-x86_64-dtc
-            mingw-w64-clang-x86_64-spice-protocol
+            mingw-w64-clang-x86_64-spice-protocol mingw-w64-clang-x86_64-zstd
             mingw-w64-clang-x86_64-libva
             mingw-w64-clang-x86_64-mesa mingw-w64-clang-x86_64-vulkan-loader
             mingw-w64-clang-x86_64-python mingw-w64-clang-x86_64-python-pip
@@ -237,7 +237,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           & ./packaging/windows-runtime/scripts/check-runtime-alpha.ps1 `
             -OutDir (Join-Path $env:RUNNER_TEMP 'releases') `
-            -Commit $env:RELEASE_ID -RequireSlim -RequiredCapability vm-suspend `
+            -Commit $env:RELEASE_ID -RequireSlim -RequiredCapability vm-suspend,win32-native-aio `
             -RequiredSuspendCompatID $env:SUSPEND_COMPAT_ID -RequiredPackagingCommit $env:GITHUB_SHA `
             -Zstd (Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'usr\bin\zstd.exe') `
             -AppliedPatches @($env:APPLIED_PATCHES -split ',' | Where-Object { $_ })

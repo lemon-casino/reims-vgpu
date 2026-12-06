@@ -4,8 +4,8 @@
 
 | 组件 | 源码 | 维护范围 |
 | :--- | :--- | :--- |
-| Reims vGPU | [`lemon-casino/reims-vgpu`](https://github.com/lemon-casino/reims-vgpu/tree/master) | 基于 `steelbrain/reims-vgpu@52b2a7afd`（含 PR `#218`~`#235`、NVIDIA Windows NVDEC/NVENC、HiDPI、NVMe 默认与 `--prev-lang`），集成 PR `#236` 休眠适配、窗口定制与内置 `vendor/qemu/` |
-| QEMU | 内置于 [`lemon-casino/reims-vgpu`](https://github.com/lemon-casino/reims-vgpu/tree/master/vendor/qemu)（`vendor/qemu/`） | 基于 `steelbrain/qemu-reims-vgpu@04fffe6631`（PR `#26`/`#28`/`#29`/`#31`~`#34` + `win32-clipboard`）+ PR `#30` 休眠状态机 + Win32 64 位偏移/AppleSMC VMState/Win10 SIPI/动态 `fd_set` 修复 |
+| Reims vGPU | [`lemon-casino/reims-vgpu`](https://github.com/lemon-casino/reims-vgpu/tree/master) | 基于 `steelbrain/reims-vgpu@52b2a7afd`（含 PR `#218`~`#235`、NVIDIA Windows NVDEC/NVENC、HiDPI、NVMe 默认与 `--prev-lang`），集成 PR `#236` 休眠适配、窗口定制、`--disk-cache` / Windows 原始磁盘 `in-place` / `win32-native-aio` 与内置 `vendor/qemu/` |
+| QEMU | 内置于 [`lemon-casino/reims-vgpu`](https://github.com/lemon-casino/reims-vgpu/tree/master/vendor/qemu)（`vendor/qemu/`） | 基于 `steelbrain/qemu-reims-vgpu@04fffe6631`（PR `#26`/`#28`/`#29`/`#31`~`#34` + `win32-clipboard`）+ PR `#30` 休眠状态机 + Win32 64 位偏移/AppleSMC VMState/Win10 SIPI/动态 `fd_set` 修复 + Windows 原始磁盘（`\\?\Volume{...}`）与 `host_device` 原生 IOCP AIO 支持 |
 | metal2vulkan | [`lemon-casino/metal2vulkan`](https://github.com/lemon-casino/metal2vulkan/tree/master) | 基于 `steelbrain/metal2vulkan@5649cd31c`（保留 PR `#32`/`#33` 休眠捕获重放 API）+ Places 纹理池隔离 + PR `#24` multi-draw-indirect |
 | reims-util | [`steelbrain/reims-util`](https://github.com/steelbrain/reims-util/tree/master) | OpenCore 与 macOS 安装介质，固定至 `92ec95fa5c`（支持 `--prev-lang` 语言保留） |
 
@@ -15,7 +15,7 @@ Alpha 编号与挂起兼容判定见 [Alpha 运行时编号与挂起兼容性规
 
 ## 构建时应用的依赖补丁
 
-[`series.txt`](series.txt) 目前为空。临时补丁按清单顺序应用，冲突会停止构建。客户端的运行时包格式见[便携运行时规范](https://github.com/Nwflower/Reims-Go/blob/main/docs/portable-runtime-spec.md)。
+[`series.txt`](series.txt) 目前为空。临时补丁按清单顺序应用，冲突会停止构建。客户端的运行时包格式见[便携运行时规范](https://github.com/lemon-casino/UNR/blob/main/docs/portable-runtime-spec.md)。
 
 ---
 

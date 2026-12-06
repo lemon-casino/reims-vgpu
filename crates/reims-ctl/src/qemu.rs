@@ -132,7 +132,7 @@
 //! keyboard, the tablet and up to four host devices ([`crate::usb::devices_max`]).
 
 use crate::host::{Host, Os, Profile};
-use crate::vm::{DiskController, Graphics, Vm};
+use crate::vm::{DiskCache, DiskController, Graphics, Vm};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
@@ -526,10 +526,26 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     if c.disk_format == crate::vm::ImageFormat::Qcow2 {
         disk.push_str(",l2-cache-size=32M");
     }
-    // An install's flushes, which the module's doc measures, are dropped while the installer is
-    // attached.
-    if q.installer.is_some() {
-        disk.push_str(",cache.no-flush=on");
+    match q.disk_cache {
+        None => {
+            // An install's flushes, which the module's doc measures, are dropped while the
+            // installer is attached.
+            if q.installer.is_some() {
+                disk.push_str(",cache.no-flush=on");
+            }
+        }
+        Some(DiskCache::Writeback) => {
+            disk.push_str(",cache=writeback");
+        }
+        Some(DiskCache::None) => {
+            disk.push_str(",cache=none");
+            if ctx.host.os == Os::Windows {
+                disk.push_str(",aio=native");
+            }
+        }
+        Some(DiskCache::Unsafe) => {
+            disk.push_str(",cache=unsafe");
+        }
     }
     match q.controller() {
         // On SATA's drive options: the guest's TRIMs are dropped, as SATA's are, since passed to
@@ -1024,6 +1040,7 @@ pub(crate) mod tests {
                     cpu_model: default_cpu_model(),
                     cpu_flags: default_cpu_flags(),
                     disk_controller: Some(DiskController::Ahci),
+                    disk_cache: None,
                     disk_port: 3,
                 }),
                 vmapple: None,
@@ -3003,5 +3020,57 @@ pub(crate) mod tests {
             quote(&runtime.to_string_lossy())
         );
         assert!(script.contains(&want), "{script}");
+    }
+
+    #[test]
+    fn q35_disk_cache_policies_and_windows_native_aio() {
+        let windows = Host {
+            os: Os::Windows,
+            arch: Arch::X86_64,
+        };
+        let disk_drive = |vm: &Vm, host: Host| -> String {
+            let args = invocation(vm, &ctx(host)).unwrap().args;
+            args.into_iter()
+                .find(|a| a.starts_with("id=disk,"))
+                .expect("system disk -drive arg")
+        };
+
+        let mut vm = q35_vm();
+        let d = disk_drive(&vm, windows);
+        assert!(!d.contains("cache="), "{d}");
+        assert!(!d.contains("aio="), "{d}");
+
+        vm.config.q35.as_mut().unwrap().installer = Some("/isos/BaseSystem.img".into());
+        let d = disk_drive(&vm, windows);
+        assert!(d.contains(",cache.no-flush=on"), "{d}");
+        assert!(!d.contains("aio="), "{d}");
+
+        vm.config.q35.as_mut().unwrap().disk_cache = Some(DiskCache::Writeback);
+        let d = disk_drive(&vm, windows);
+        assert!(d.contains(",cache=writeback"), "{d}");
+        assert!(!d.contains("cache.no-flush"), "{d}");
+        assert!(!d.contains("aio="), "{d}");
+
+        vm.config.q35.as_mut().unwrap().disk_cache = Some(DiskCache::None);
+        let d_win = disk_drive(&vm, windows);
+        assert!(d_win.contains(",cache=none,aio=native"), "{d_win}");
+        let d_lin = disk_drive(&vm, linux());
+        assert!(d_lin.contains(",cache=none"), "{d_lin}");
+        assert!(!d_lin.contains("aio=native"), "{d_lin}");
+
+        vm.config.q35.as_mut().unwrap().disk_cache = Some(DiskCache::Unsafe);
+        let d = disk_drive(&vm, windows);
+        assert!(d.contains(",cache=unsafe"), "{d}");
+        assert!(!d.contains("aio="), "{d}");
+
+        let raw = r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}";
+        vm.config.disk = PathBuf::from(raw);
+        vm.config.disk_format = ImageFormat::Raw;
+        vm.config.q35.as_mut().unwrap().disk_cache = Some(DiskCache::None);
+        let d_raw = disk_drive(&vm, windows);
+        assert!(
+            d_raw.contains(&format!("format=raw,file={raw},cache=none,aio=native")),
+            "{d_raw}"
+        );
     }
 }

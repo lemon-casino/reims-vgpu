@@ -243,6 +243,37 @@ impl DiskController {
     }
 }
 
+/// Host I/O cache policy for the x86-64 system disk (`--disk-cache`).
+/// `None` in [`Q35::disk_cache`] selects the runtime default (writeback caching, with
+/// `cache.no-flush=on` while an installer is attached).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiskCache {
+    Writeback,
+    None,
+    Unsafe,
+}
+
+impl DiskCache {
+    pub fn id(self) -> &'static str {
+        match self {
+            DiskCache::Writeback => "writeback",
+            DiskCache::None => "none",
+            DiskCache::Unsafe => "unsafe",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Option<DiskCache>> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "default" => Ok(None),
+            "writeback" => Ok(Some(DiskCache::Writeback)),
+            "none" => Ok(Some(DiskCache::None)),
+            "unsafe" => Ok(Some(DiskCache::Unsafe)),
+            _ => bail!("the disk cache policy is default, writeback, none or unsafe, not {s:?}"),
+        }
+    }
+}
+
 /// reims-vgpu's displays, one by default and up to [`DISPLAYS_MAX`], each in a window of its own:
 /// each window opens at its display's size of the resolution ([`Display::window_sizes`]) and keeps
 /// the size the person gives it, which its display follows, at the refresh rate of the host
@@ -602,6 +633,9 @@ pub struct Q35 {
     /// installer may boot instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_controller: Option<DiskController>,
+    /// Host I/O cache policy for the system disk (`--disk-cache`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_cache: Option<DiskCache>,
     /// The system disk's AHCI port, on [`DiskController::Ahci`]: 3, after OpenCore's 2.
     #[serde(default = "default_disk_port")]
     pub disk_port: u32,
@@ -1065,6 +1099,9 @@ impl Vm {
     /// there with `\` alone can name a file with `/` inside its path, as an installer reims-util
     /// downloaded into `~\.local/share\reims-ctl\installers`.
     pub fn path(&self, p: &Path) -> PathBuf {
+        if paths::is_windows_raw_device(p) {
+            return p.to_path_buf();
+        }
         paths::native(if p.is_absolute() {
             p.to_path_buf()
         } else {
@@ -1493,6 +1530,7 @@ pub(crate) mod tests {
                 cpu_model: default_cpu_model(),
                 cpu_flags: default_cpu_flags(),
                 disk_controller: Some(DiskController::Nvme),
+                disk_cache: None,
                 disk_port: 3,
             }),
             vmapple: None,
@@ -1770,6 +1808,55 @@ pub(crate) mod tests {
         let vm = Vm::load(&dir).unwrap();
         let q = vm.config.q35.as_ref().unwrap();
         assert_eq!(q.disk_controller, Some(DiskController::Ahci));
+    }
+
+    #[test]
+    fn disk_cache_parses_saves_and_clears_on_default() {
+        assert_eq!(DiskCache::parse("").unwrap(), None);
+        assert_eq!(DiskCache::parse("default").unwrap(), None);
+        assert_eq!(DiskCache::parse("writeback").unwrap(), Some(DiskCache::Writeback));
+        assert_eq!(DiskCache::parse("none").unwrap(), Some(DiskCache::None));
+        assert_eq!(DiskCache::parse("unsafe").unwrap(), Some(DiskCache::Unsafe));
+        assert!(DiskCache::parse("directsync").is_err());
+
+        let env = crate::testenv::Env::new("vm-disk-cache");
+        let dir = env.root.join("vm");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut vm = Vm {
+            dir: dir.clone(),
+            config: x86_64_config(),
+        };
+        vm.save().unwrap();
+        let saved = std::fs::read_to_string(dir.join(CONFIG_FILE)).unwrap();
+        assert!(!saved.contains("disk_cache"), "{saved}");
+
+        vm.config.q35.as_mut().unwrap().disk_cache = Some(DiskCache::None);
+        vm.save().unwrap();
+        let saved = std::fs::read_to_string(dir.join(CONFIG_FILE)).unwrap();
+        assert!(saved.contains("disk_cache = \"none\"\n"), "{saved}");
+        let mut reloaded = Vm::load(&dir).unwrap();
+        assert_eq!(
+            reloaded.config.q35.as_ref().unwrap().disk_cache,
+            Some(DiskCache::None)
+        );
+
+        reloaded.config.q35.as_mut().unwrap().disk_cache = None;
+        reloaded.save().unwrap();
+        let saved = std::fs::read_to_string(dir.join(CONFIG_FILE)).unwrap();
+        assert!(!saved.contains("disk_cache"), "{saved}");
+        let cleared = Vm::load(&dir).unwrap();
+        assert_eq!(cleared.config.q35.as_ref().unwrap().disk_cache, None);
+    }
+
+    #[test]
+    fn windows_raw_device_disk_path_is_not_joined_with_vm_dir() {
+        let mut vm = Vm {
+            dir: PathBuf::from(r"C:\vms\mac"),
+            config: x86_64_config(),
+        };
+        let raw = r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}";
+        vm.config.disk = PathBuf::from(raw);
+        assert_eq!(vm.disk(), PathBuf::from(raw));
     }
 
     /// What an older reims-ctl saved for apple-gfx alone (video acceleration, HiDPI and the

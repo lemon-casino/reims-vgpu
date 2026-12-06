@@ -82,6 +82,9 @@ pub struct Spec {
     pub cpus: Option<u32>,
     pub memory_mib: Option<u64>,
     pub disk: Option<DiskSource>,
+    /// System disk cache policy; none leaves the default (with `cache.no-flush=on` while an
+    /// installer is attached).
+    pub disk_cache: Option<DiskCache>,
     /// The graphics device; none for the default, reims-vgpu's own.
     pub graphics: Option<Graphics>,
     pub display: Display,
@@ -115,6 +118,7 @@ impl Spec {
             cpus: None,
             memory_mib: None,
             disk: None,
+            disk_cache: None,
             graphics: None,
             display: Display::default(),
             gpu: Gpu::default(),
@@ -215,6 +219,9 @@ pub fn create_with(
         bail!("{}", crate::host::UNSUPPORTED);
     }
     if profile == Profile::VmappleArm64 {
+        if spec.disk_cache.is_some() {
+            bail!("--disk-cache is for x86-64 VMs");
+        }
         return create_vmapple(spec, progress, restorer, cancel);
     }
     if spec.ipsw.is_some() {
@@ -229,11 +236,20 @@ pub fn create_with(
     check_free(&dir)?;
     // What was given is checked before the slow steps: a download, a disk's copy.
     let mut foreign = None;
-    if let Some(DiskSource::Existing { path, .. }) = &spec.disk {
-        if !path.is_file() {
-            bail!("the disk {} does not exist", path.display());
+    if let Some(DiskSource::Existing { path, mode }) = &spec.disk {
+        if paths::is_windows_raw_device(path) {
+            if *mode != ImportMode::InPlace {
+                bail!(
+                    "a raw disk device ({}) can only be used with --disk-mode in-place",
+                    path.display()
+                );
+            }
+        } else {
+            if !path.is_file() {
+                bail!("the disk {} does not exist", path.display());
+            }
+            foreign = foreign_disk(path, profile)?;
         }
-        foreign = foreign_disk(path, profile)?;
     }
     check_disk_fits(&spec, &dir, foreign.as_ref())?;
     if let (Some(f), Some(DiskSource::Existing { path, .. })) = (&foreign, &spec.disk) {
@@ -717,6 +733,9 @@ fn check_disk_fits(spec: &Spec, dir: &Path, foreign: Option<&Foreign>) -> Result
             path,
             mode: ImportMode::Copy,
         }) => {
+            if paths::is_windows_raw_device(path) {
+                return Ok(());
+            }
             let len = std::fs::metadata(path)
                 .with_context(|| format!("read {}", path.display()))?
                 .len();
@@ -737,7 +756,12 @@ fn check_disk_fits(spec: &Spec, dir: &Path, foreign: Option<&Foreign>) -> Result
         Some(DiskSource::Existing {
             path,
             mode: ImportMode::InPlace,
-        }) => check_image_fits(path, ImageFormat::detect(path)?),
+        }) => {
+            if paths::is_windows_raw_device(path) {
+                return Ok(());
+            }
+            check_image_fits(path, ImageFormat::detect(path)?)
+        }
         None => Ok(()),
     }
 }
@@ -783,6 +807,9 @@ pub const MAKE_A_VM_OF_THE_COPY: &str =
 /// isn't there or doesn't open the image, the disk goes on as `detect` reads it. `profile` names
 /// the QEMU whose qemu-img reads it.
 pub fn check_disk_format(path: &Path, profile: Profile, then: &str) -> Result<()> {
+    if paths::is_windows_raw_device(path) {
+        return Ok(());
+    }
     let Ok(img) = install::qemu_img(profile) else {
         return Ok(());
     };
@@ -855,6 +882,9 @@ fn qemu_img_json(img: &Path, args: &[&str], path: &Path) -> Option<serde_json::V
 /// Whether QEMU's probe reads the disk image at `path` as neither qcow2 nor raw, which a create
 /// converts ([`foreign_disk`]), with the qemu-img of `profile`'s QEMU.
 pub fn is_foreign(path: &Path, profile: Profile) -> bool {
+    if paths::is_windows_raw_device(path) {
+        return false;
+    }
     let Ok(img) = install::qemu_img(profile) else {
         return false;
     };
@@ -882,6 +912,9 @@ pub struct Foreign {
 /// would flatten into it; holding snapshots, which it would drop. `profile` names the QEMU whose
 /// qemu-img reads it.
 pub fn foreign_disk(path: &Path, profile: Profile) -> Result<Option<Foreign>> {
+    if paths::is_windows_raw_device(path) {
+        return Ok(None);
+    }
     let Ok(img) = install::qemu_img(profile) else {
         return Ok(None);
     };
@@ -1188,6 +1221,9 @@ fn new_mac_note(spec: &Spec) -> Option<&'static str> {
 /// The OpenCore image beside an existing disk, as a VM's directory holds them, reims-ctl's or one
 /// reims-util made an image into: `opencore.qcow2`, else `opencore.img`, in the disk's directory.
 fn image_beside(disk: &Path) -> Option<PathBuf> {
+    if paths::is_windows_raw_device(disk) {
+        return None;
+    }
     let dir = disk.parent()?;
     ["opencore.qcow2", "opencore.img"]
         .into_iter()
@@ -1430,6 +1466,7 @@ fn make_q35(
         cpu_model: default_cpu_model(),
         cpu_flags: default_cpu_flags(),
         disk_controller: Some(DiskController::Nvme),
+        disk_cache: spec.disk_cache,
         disk_port: 3,
     });
     Ok(Vm {
@@ -1445,6 +1482,15 @@ fn import_disk(
     stem: &str,
     progress: &mut dyn FnMut(&str),
 ) -> Result<(PathBuf, ImageFormat)> {
+    if paths::is_windows_raw_device(src) {
+        if mode != ImportMode::InPlace {
+            bail!(
+                "a raw disk device ({}) can only be used with --disk-mode in-place",
+                src.display()
+            );
+        }
+        return Ok((src.to_path_buf(), ImageFormat::Raw));
+    }
     if !src.is_file() {
         bail!("the disk {} does not exist", src.display());
     }
@@ -3455,5 +3501,24 @@ esac
         .to_string();
         assert_eq!(e, crate::host::UNSUPPORTED);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn windows_raw_device_requires_in_place_and_skips_file_probes() {
+        let raw = Path::new(r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}");
+        let mut quiet = |_: &str| {};
+        let err = import_disk(raw, ImportMode::Copy, Path::new("."), "disk", &mut quiet)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--disk-mode in-place"), "{err}");
+
+        let (disk, fmt) =
+            import_disk(raw, ImportMode::InPlace, Path::new("."), "disk", &mut quiet).unwrap();
+        assert_eq!(disk, raw);
+        assert_eq!(fmt, ImageFormat::Raw);
+        assert!(!is_foreign(raw, Profile::Q35X86_64));
+        assert!(foreign_disk(raw, Profile::Q35X86_64).unwrap().is_none());
+        assert!(check_disk_format(raw, Profile::Q35X86_64, MAKE_A_VM_OF_THE_COPY).is_ok());
+        assert!(image_beside(raw).is_none());
     }
 }

@@ -736,6 +736,10 @@ pub struct CreateArgs {
     /// directory are on one file system that makes them, else a full copy) or in-place
     #[arg(long, default_value = "copy")]
     pub disk_mode: String,
+    /// System disk cache policy: default, writeback, none (direct I/O; uses Windows native AIO on
+    /// Windows hosts), or unsafe
+    #[arg(long)]
+    pub disk_cache: Option<String>,
     /// Download this macOS from Apple to install: a name (tahoe), a number (26) or latest; with
     /// --offline, also a release (26.6.2) or a build (25G83)
     #[arg(long, value_name = "VERSION", conflicts_with = "installer")]
@@ -843,6 +847,10 @@ pub struct SetArgs {
     /// its first start with no installer attached; ahci keeps it on SATA
     #[arg(long)]
     pub disk_controller: Option<String>,
+    /// System disk cache policy: default, writeback, none (direct I/O; uses Windows native AIO on
+    /// Windows hosts), or unsafe
+    #[arg(long)]
+    pub disk_cache: Option<String>,
     /// The size each of reims-vgpu's windows opens at, WIDTHxHEIGHT in the desktop's points:
     /// one size for every display, or one for each display, comma-separated
     /// (2560x1440,1920x1080); on a headless start (start --headless), each display's mode
@@ -1262,6 +1270,12 @@ fn create_cmd(a: CreateArgs, host: Host) -> Result<()> {
             size_mib: create::DEFAULT_DISK_MIB,
         }),
     };
+    s.disk_cache = a
+        .disk_cache
+        .as_deref()
+        .map(vm::DiskCache::parse)
+        .transpose()?
+        .flatten();
     let abs = |p: &Option<PathBuf>| p.as_ref().map(|p| paths::absolute(&p.to_string_lossy()));
     s.macos = a.macos.clone().map(|version| reims_util::Download {
         version,
@@ -1513,14 +1527,19 @@ pub fn describe(vm: &Vm, host: Host, full: Option<&runtime::DiskFull>) -> Vec<(S
         Err(_) => paths::tilde(&disk),
     };
     match &c.q35 {
-        Some(q) => add(
-            "disk",
-            format!(
-                "{disk_name} ({}, {})",
-                c.disk_format.as_str(),
-                controller_named(q)
-            ),
-        ),
+        Some(q) => {
+            add(
+                "disk",
+                format!(
+                    "{disk_name} ({}, {})",
+                    c.disk_format.as_str(),
+                    controller_named(q)
+                ),
+            );
+            if let Some(cache) = q.disk_cache {
+                add("disk cache", cache.id().into());
+            }
+        }
         None => add("disk", format!("{disk_name} ({})", c.disk_format.as_str())),
     }
     if let Some(a) = &c.vmapple {
@@ -1779,6 +1798,13 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
         match &mut c.q35 {
             Some(q) => q.disk_controller = Some(d),
             None => bail!("{}: --disk-controller is for x86-64 VMs", c.name),
+        }
+    }
+    if let Some(dc) = &a.disk_cache {
+        let dc = vm::DiskCache::parse(dc)?;
+        match &mut c.q35 {
+            Some(q) => q.disk_cache = dc,
+            None => bail!("{}: --disk-cache is for x86-64 VMs", c.name),
         }
     }
     // A count given is checked against the graphics; one kept from reims-vgpu waits unused on
@@ -3348,5 +3374,49 @@ mod tests {
         assert!(copy.is_file());
         drop(held);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn set_and_describe_disk_cache_round_trip() {
+        let env = Env::new("set-disk-cache");
+        let dir = env.root.join("vms/t");
+        register("t", &dir, &config(""));
+        let host = Host::current();
+        let disk_cache_line = |vm: &Vm| {
+            describe(vm, host, None)
+                .into_iter()
+                .find(|(k, _)| k == "disk cache")
+                .map(|(_, v)| v)
+        };
+
+        let vm = Vm::load(&dir).unwrap();
+        assert_eq!(disk_cache_line(&vm), None);
+
+        for (arg, expected) in [
+            ("none", Some("none")),
+            ("writeback", Some("writeback")),
+            ("unsafe", Some("unsafe")),
+            ("default", None),
+        ] {
+            set(
+                set_args(&["reims-ctl", "set", "t", "--disk-cache", arg]),
+                host,
+            )
+            .unwrap();
+            let vm = Vm::load(&dir).unwrap();
+            assert_eq!(
+                disk_cache_line(&vm).as_deref(),
+                expected,
+                "after --disk-cache {arg}"
+            );
+        }
+
+        let err = set(
+            set_args(&["reims-ctl", "set", "t", "--disk-cache", "directsync"]),
+            host,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("default, writeback, none or unsafe"), "{err}");
     }
 }

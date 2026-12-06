@@ -378,9 +378,12 @@ fn preflight_on(vm: &Vm, host: Host, kernel: &dyn Fn() -> Option<(u32, u32)>) ->
         }
         Ok(())
     };
-    need(&vm.disk(), "the disk")?;
-    crate::create::check_disk_format(&vm.disk(), c.profile, crate::create::MAKE_A_VM_OF_THE_COPY)?;
-    crate::create::check_image_fits(&vm.disk(), c.disk_format)?;
+    let disk = vm.disk();
+    if !crate::paths::is_windows_raw_device(&disk) {
+        need(&disk, "the disk")?;
+    }
+    crate::create::check_disk_format(&disk, c.profile, crate::create::MAKE_A_VM_OF_THE_COPY)?;
+    crate::create::check_image_fits(&disk, c.disk_format)?;
     match c.profile {
         Profile::Q35X86_64 => {
             let q = c.q35.as_ref().unwrap();
@@ -1145,7 +1148,13 @@ pub fn now_stamp(fmt: &str) -> String {
 /// second's start on its lock of the image; on macOS QEMU locks no image, and both would write
 /// the disk. An error where that can't be told ([`other_using`]).
 fn running_on_disk(vm: &Vm) -> Result<Option<String>> {
-    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let real = |p: &Path| {
+        if crate::paths::is_windows_raw_device(p) {
+            std::path::PathBuf::from(p.to_string_lossy().trim().to_ascii_lowercase())
+        } else {
+            std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+        }
+    };
     let disk = real(&vm.disk());
     let whether = format!("another VM runs on {}'s disk", vm.name());
     other_using(Some(vm.name()), &whether, |other| {

@@ -123,12 +123,22 @@ static int is_windows_drive_prefix(const char *filename)
 
 int is_windows_drive(const char *filename)
 {
+    const char *rest = NULL;
+
     if (is_windows_drive_prefix(filename) &&
         filename[2] == '\0')
         return 1;
     if (strstart(filename, "\\\\.\\", NULL) ||
         strstart(filename, "//./", NULL))
         return 1;
+    if (strstart(filename, "\\\\?\\", &rest) ||
+        strstart(filename, "//?/", &rest)) {
+        if (stristart(rest, "Volume{", NULL) ||
+            stristart(rest, "PhysicalDrive", NULL) ||
+            stristart(rest, "Harddisk", NULL)) {
+            return 1;
+        }
+    }
     return 0;
 }
 #endif

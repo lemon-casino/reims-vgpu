@@ -38,10 +38,39 @@ pub fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("\\"))
 }
 
+/// Whether `p` names a Windows raw disk, partition, or volume device path
+/// (`\\.\PhysicalDrive0`, `\\.\Harddisk1Partition2`, `\\.\D:`, `\\?\Volume{...}`).
+/// Regular Win32 extended-length paths such as `\\?\C:\vms\disk.qcow2` return false.
+pub fn is_windows_raw_device(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    let s = s.trim();
+    if let Some(rest) = s.strip_prefix(r"\\.\").or_else(|| s.strip_prefix("//./")) {
+        let low = rest.to_ascii_lowercase();
+        if low.starts_with("physicaldrive")
+            || low.starts_with("harddisk")
+            || low.starts_with("volume{")
+        {
+            return true;
+        }
+        let b = rest.as_bytes();
+        return b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix("//?/")) {
+        let low = rest.to_ascii_lowercase();
+        return low.starts_with("volume{")
+            || low.starts_with("physicaldrive")
+            || low.starts_with("harddisk");
+    }
+    false
+}
+
 /// `p` in the host's own form: on Windows with `\` for each `/` between its parts, as a path a
 /// user or a Unix-like shell gives (`C:/vms`) has them, which a part joined to it would print
 /// after a `\`; elsewhere as it is.
 pub fn native(p: PathBuf) -> PathBuf {
+    if is_windows_raw_device(&p) {
+        return p;
+    }
     if cfg!(windows) {
         p.components().collect()
     } else {
@@ -159,6 +188,10 @@ pub fn expand(p: &str) -> PathBuf {
 
 /// `p` made absolute against the current directory, `~` expanded, without resolving links.
 pub fn absolute(p: &str) -> PathBuf {
+    let trimmed = p.trim();
+    if is_windows_raw_device(Path::new(trimmed)) {
+        return PathBuf::from(trimmed);
+    }
     let e = expand(p);
     if e.is_absolute() {
         e
@@ -170,6 +203,9 @@ pub fn absolute(p: &str) -> PathBuf {
 /// `p` with the home shown as `~`, for display, in the host's own form ([`native`]): `~/a/b`, and
 /// on Windows `~\a\b`.
 pub fn tilde(p: &Path) -> String {
+    if is_windows_raw_device(p) {
+        return p.display().to_string();
+    }
     let h = home();
     match p.strip_prefix(&h) {
         Ok(rest) if !h.as_os_str().is_empty() && h != Path::new("/") => {
@@ -244,5 +280,35 @@ mod tests {
         assert_eq!(native(PathBuf::from("a//b/./c")), PathBuf::from("a//b/./c"));
         assert_eq!(expand(r"~\vms"), PathBuf::from(r"~\vms"));
         assert_eq!(tilde(&home().join(".local/share")), "~/.local/share");
+    }
+
+    #[test]
+    fn windows_raw_device_paths_are_detected_and_preserved() {
+        for raw in [
+            r"\\.\PhysicalDrive0",
+            r"\\.\Harddisk1Partition2",
+            r"\\.\D:",
+            r"\\.\Volume{12345678-1234-1234-1234-1234567890ab}",
+            r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}",
+            r"\\?\PhysicalDrive1",
+            r"\\?\Harddisk2Partition1",
+            "//./PhysicalDrive0",
+            "//?/Volume{12345678-1234-1234-1234-1234567890ab}",
+        ] {
+            let p = Path::new(raw);
+            assert!(is_windows_raw_device(p), "{raw}");
+            assert_eq!(absolute(raw), PathBuf::from(raw));
+            assert_eq!(native(PathBuf::from(raw)), PathBuf::from(raw));
+            assert_eq!(tilde(p), raw);
+        }
+        for regular in [
+            r"\\?\C:\vms\disk.qcow2",
+            r"C:\vms\disk.qcow2",
+            "/dev/sda",
+            "disk.qcow2",
+            r"\\.\not-a-drive-letter",
+        ] {
+            assert!(!is_windows_raw_device(Path::new(regular)), "{regular}");
+        }
     }
 }
